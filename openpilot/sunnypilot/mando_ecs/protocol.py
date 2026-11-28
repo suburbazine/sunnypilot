@@ -1062,7 +1062,7 @@ VOICE_WAKE_WORD = "suspension"
 VOICE_GRAMMAR_WORDS: tuple[str, ...] = (
   "suspension",
   "max", "comfort", "plush", "soft", "softer", "softest", "smooth", "smoother",
-  "adaptive", "gt", "touring", "grand",
+  "adaptive", "g", "t", "touring", "grand",
   "canyon", "sport", "spirited",
   "track", "race",
   "stock", "factory", "oem",
@@ -1166,7 +1166,7 @@ def parse_voice_command(raw_text: str, require_wake: bool = True) -> VoiceComman
   # 3. Mode selection commands
   if ("max" in tokens and "comfort" in tokens) or "comfort" in tokens or "plush" in tokens or "softest" in tokens:
     return VoiceCommand(kind="mode", mode=AutoTuneTargetMode.MAX_COMFORT, sound_clip="max_comfort", summary="Max Comfort mode")
-  if "gt" in tokens or "adaptive" in tokens or "touring" in tokens or "grand" in tokens:
+  if "gt" in tokens or ("g" in tokens and "t" in tokens) or "adaptive" in tokens or "touring" in tokens or "grand" in tokens:
     return VoiceCommand(kind="mode", mode=AutoTuneTargetMode.ADAPTIVE_GT, sound_clip="adaptive_gt", summary="Adaptive GT mode")
   if "canyon" in tokens or "sport" in tokens or "spirited" in tokens:
     return VoiceCommand(kind="mode", mode=AutoTuneTargetMode.CANYON, sound_clip="canyon", summary="Canyon mode")

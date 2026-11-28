@@ -129,6 +129,7 @@ class TestMandoEcsProtocol(unittest.TestCase):
     self.assertEqual(parse_voice_command("suspension max comfort").mode, AutoTuneTargetMode.MAX_COMFORT)
     self.assertEqual(parse_voice_command("suspension comfort").mode, AutoTuneTargetMode.MAX_COMFORT)
     self.assertEqual(parse_voice_command("suspension adaptive gt").mode, AutoTuneTargetMode.ADAPTIVE_GT)
+    self.assertEqual(parse_voice_command("suspension g t").mode, AutoTuneTargetMode.ADAPTIVE_GT)
     self.assertEqual(parse_voice_command("suspension canyon").mode, AutoTuneTargetMode.CANYON)
     self.assertEqual(parse_voice_command("suspension track").mode, AutoTuneTargetMode.TRACK)
     self.assertEqual(parse_voice_command("suspension stock").mode, AutoTuneTargetMode.STOCK)
