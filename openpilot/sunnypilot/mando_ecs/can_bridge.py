@@ -1,6 +1,8 @@
 """
-Non-blocking Unix datagram IPC helpers for Mando ECS:
-  - TX CAN frames from `mando_ecsd` -> `card.py` (strictly validated 0x670..0x674, bus 0, 8 bytes)
+Non-blocking Unix datagram IPC helpers for Mando ECS & Hyundai cluster chimes:
+  - TX CAN frames -> `card.py`:
+      * Mando ECS RAM frames (`0x670..0x674`, bus 0, 8 bytes)
+      * Hyundai `LFAHDA_MFC` `HDA_Chime` frames (`0x485`, bus 0, 4 bytes, strictly `00/80 00 00 00`)
   - Voice commands from `ecs_voiced` -> `mando_ecsd`
   - Spoken confirmation clip requests from `mando_ecsd` / `ecs_voiced` -> `soundd.py`
 """
@@ -18,7 +20,13 @@ ECS_CMD_SOCK_PATH = "/tmp/mando_ecs_cmd.sock"
 ECS_SOUND_SOCK_PATH = "/tmp/mando_ecs_sound.sock"
 ECS_UI_SOCK_PATH = "/tmp/mando_ecs_ui.sock"
 
-_FRAME_STRUCT = struct.Struct("<HB8s")  # uint16 addr, uint8 bus, 8-byte data
+CAN_HDA_CHIME_TX_ID = 0x485
+HDA_CHIME_FRAME_OFF = b"\x00\x00\x00\x00"
+HDA_CHIME_FRAME_ON = b"\x80\x00\x00\x00"
+HDA_CHIME_ALLOWED_PAYLOADS = frozenset((HDA_CHIME_FRAME_OFF, HDA_CHIME_FRAME_ON))
+
+_FRAME_STRUCT = struct.Struct("<HB8s")        # uint16 addr, uint8 bus, 8-byte data (Mando ECS 0x670..0x674)
+_CHIME_FRAME_STRUCT = struct.Struct("<HB4s")  # uint16 addr, uint8 bus, 4-byte data (LFAHDA_MFC 0x485)
 
 
 def _make_dgram_server(path: str) -> socket.socket | None:
@@ -50,13 +58,32 @@ def _send_dgram(path: str, payload: bytes) -> bool:
 
 
 class EcsCanTxReceiver:
-  """Owned by `card.py`; drains up to `max_frames` validated 0x670..0x674 frames per 10ms tick."""
+  """Owned by `card.py`; drains validated Mando ECS (`0x670..0x674`, 8B) and/or HDA_Chime (`0x485`, 4B) frames."""
 
-  def __init__(self, path: str = ECS_TX_SOCK_PATH):
+  def __init__(
+    self,
+    path: str = ECS_TX_SOCK_PATH,
+    *,
+    allow_ecs_ram: bool = True,
+    allow_hda_chime: bool = False,
+  ):
     self.path = path
+    self.allow_ecs_ram = bool(allow_ecs_ram)
+    self.allow_hda_chime = bool(allow_hda_chime)
     self._sock = _make_dgram_server(path)
 
-  def drain(self, max_frames: int = 5) -> list[tuple[int, bytes, int]]:
+  def _decode_frame(self, raw: bytes) -> tuple[int, bytes, int] | None:
+    if self.allow_ecs_ram and len(raw) == _FRAME_STRUCT.size:
+      addr, bus, data = _FRAME_STRUCT.unpack(raw)
+      if bus == 0 and addr in CAN_CAL_TX_ALL_IDS and len(data) == 8:
+        return (addr, data, bus)
+    elif self.allow_hda_chime and len(raw) == _CHIME_FRAME_STRUCT.size:
+      addr, bus, data = _CHIME_FRAME_STRUCT.unpack(raw)
+      if bus == 0 and addr == CAN_HDA_CHIME_TX_ID and data in HDA_CHIME_ALLOWED_PAYLOADS:
+        return (addr, data, bus)
+    return None
+
+  def drain(self, max_frames: int = 8) -> list[tuple[int, bytes, int]]:
     if self._sock is None:
       return []
     out: list[tuple[int, bytes, int]] = []
@@ -67,11 +94,9 @@ class EcsCanTxReceiver:
         break
       except OSError:
         break
-      if len(raw) != _FRAME_STRUCT.size:
-        continue
-      addr, bus, data = _FRAME_STRUCT.unpack(raw)
-      if bus == 0 and addr in CAN_CAL_TX_ALL_IDS and len(data) == 8:
-        out.append((addr, data, bus))
+      frame = self._decode_frame(raw)
+      if frame is not None:
+        out.append(frame)
     return out
 
   def close(self) -> None:
@@ -87,6 +112,11 @@ def send_ecs_can_frame(addr: int, data: bytes, bus: int = 0, path: str = ECS_TX_
   if bus != 0 or addr not in CAN_CAL_TX_ALL_IDS or len(data) != 8:
     return False
   return _send_dgram(path, _FRAME_STRUCT.pack(addr, bus, data))
+
+
+def send_hda_chime_frame(active: bool, path: str = ECS_TX_SOCK_PATH) -> bool:
+  data = HDA_CHIME_FRAME_ON if active else HDA_CHIME_FRAME_OFF
+  return _send_dgram(path, _CHIME_FRAME_STRUCT.pack(CAN_HDA_CHIME_TX_ID, 0, data))
 
 
 class EcsJsonReceiver:

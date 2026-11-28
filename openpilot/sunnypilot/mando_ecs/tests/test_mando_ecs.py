@@ -326,6 +326,163 @@ class TestMandoEcsProtocol(unittest.TestCase):
     self.assertAlmostEqual(float(np.max(np.abs(out))), expected_peak, places=4)
     self.assertGreater(float(np.max(np.abs(out))), 0.85)
 
+  def test_can_bridge_hda_chime_validation(self):
+    import struct
+    from openpilot.sunnypilot.mando_ecs.can_bridge import (
+      CAN_HDA_CHIME_TX_ID,
+      EcsCanTxReceiver,
+      HDA_CHIME_FRAME_OFF,
+      HDA_CHIME_FRAME_ON,
+      _CHIME_FRAME_STRUCT,
+      _FRAME_STRUCT,
+    )
+
+    # Instantiate decoder without requiring AF_UNIX socket on Windows
+    rx_chime_only = object.__new__(EcsCanTxReceiver)
+    rx_chime_only.allow_ecs_ram = False
+    rx_chime_only.allow_hda_chime = True
+
+    # Valid 4-byte 0x485 ON/OFF frames on bus 0 pass
+    self.assertEqual(
+      rx_chime_only._decode_frame(_CHIME_FRAME_STRUCT.pack(CAN_HDA_CHIME_TX_ID, 0, HDA_CHIME_FRAME_ON)),
+      (0x485, b"\x80\x00\x00\x00", 0),
+    )
+    self.assertEqual(
+      rx_chime_only._decode_frame(_CHIME_FRAME_STRUCT.pack(CAN_HDA_CHIME_TX_ID, 0, HDA_CHIME_FRAME_OFF)),
+      (0x485, b"\x00\x00\x00\x00", 0),
+    )
+    # Any other bit (e.g. HDA icon/LFA icon bits), wrong bus, wrong addr, or wrong DLC is rejected
+    self.assertIsNone(rx_chime_only._decode_frame(_CHIME_FRAME_STRUCT.pack(0x485, 0, b"\x01\x00\x00\x00")))
+    self.assertIsNone(rx_chime_only._decode_frame(_CHIME_FRAME_STRUCT.pack(0x485, 0, b"\x81\x00\x00\x00")))
+    self.assertIsNone(rx_chime_only._decode_frame(_CHIME_FRAME_STRUCT.pack(0x485, 2, HDA_CHIME_FRAME_ON)))
+    self.assertIsNone(rx_chime_only._decode_frame(_CHIME_FRAME_STRUCT.pack(0x18F, 0, HDA_CHIME_FRAME_ON)))
+    self.assertIsNone(rx_chime_only._decode_frame(struct.pack("<HB8s", 0x485, 0, b"\x80" + b"\x00" * 7)))
+    # ECS RAM frame rejected when allow_ecs_ram=False
+    self.assertIsNone(rx_chime_only._decode_frame(_FRAME_STRUCT.pack(0x670, 0, b"\x11" + b"\x00" * 7)))
+
+    # Chime frame rejected when allow_hda_chime=False (e.g. SEND_LFA / CANFD cars)
+    rx_ecs_only = object.__new__(EcsCanTxReceiver)
+    rx_ecs_only.allow_ecs_ram = True
+    rx_ecs_only.allow_hda_chime = False
+    self.assertIsNone(rx_ecs_only._decode_frame(_CHIME_FRAME_STRUCT.pack(0x485, 0, HDA_CHIME_FRAME_ON)))
+    self.assertEqual(
+      rx_ecs_only._decode_frame(_FRAME_STRUCT.pack(0x670, 0, b"\x11" + b"\x00" * 7)),
+      (0x670, b"\x11" + b"\x00" * 7, 0),
+    )
+
+  def test_cluster_chime_patterns_lifecycle_and_safety(self):
+    from openpilot.sunnypilot.mando_ecs.cluster_chime import (
+      ALERT_DISENGAGE,
+      ALERT_ENGAGE,
+      ALERT_NONE,
+      ALERT_WARNING_IMMEDIATE,
+      CLEAR_OFF_TICKS,
+      PREEMPT_OFF_TICKS,
+      SP_ALERT_PATTERNS,
+      ClusterChimeController,
+    )
+
+    tx: list[bool] = []
+    ctrl = ClusterChimeController(enabled=True, send_fn=lambda active: (tx.append(active), True)[1])
+
+    # Idle emits zero frames
+    for _ in range(5):
+      self.assertIsNone(ctrl.step())
+    self.assertEqual(tx, [])
+
+    # One-shot engage: 4 ON frames + 4 trailing OFF frames, then completely silent
+    ctrl.trigger_alert(ALERT_ENGAGE)
+    for _ in range(12):
+      ctrl.step()
+    self.assertEqual(tx, [True] * 4 + [False] * CLEAR_OFF_TICKS)
+
+    # One-shot disengage: 2 chimes, NOT truncated if alert clears early (stop_looping)
+    tx.clear()
+    ctrl.trigger_alert(ALERT_DISENGAGE)
+    ctrl.step()
+    ctrl.stop_looping()
+    for _ in range(25):
+      ctrl.step()
+    self.assertEqual(tx, [True] * 4 + [False] * 5 + [True] * 4 + [False] * CLEAR_OFF_TICKS)
+
+    # Preemption mid-ON inserts PREEMPT_OFF_TICKS falling-edge gap before new rising edge
+    tx.clear()
+    ctrl.trigger_ecs_clip("wake")
+    ctrl.step()  # ON tick 1
+    ctrl.step()  # ON tick 2
+    ctrl.trigger_alert(ALERT_WARNING_IMMEDIATE)
+    for _ in range(PREEMPT_OFF_TICKS + 4 + 5 + 4):
+      ctrl.step()
+    self.assertEqual(
+      tx,
+      [True] * 2 + [False] * PREEMPT_OFF_TICKS + [True] * 4 + [False] * 5 + [True] * 4,
+    )
+
+    # Stopping looping alert mid-ON flushes exactly CLEAR_OFF_TICKS OFF frames, then silence
+    tx.clear()
+    ctrl.stop_looping()
+    for _ in range(10):
+      ctrl.step()
+    self.assertEqual(tx, [False] * CLEAR_OFF_TICKS)
+
+    # Disabling toggle mid-ON still flushes OFF frames and blocks subsequent triggers
+    tx.clear()
+    ctrl.trigger_ecs_clip("track")
+    ctrl.step()
+    ctrl.set_enabled(False)
+    for _ in range(10):
+      ctrl.step()
+    self.assertEqual(tx, [True] + [False] * CLEAR_OFF_TICKS)
+    tx.clear()
+    ctrl.trigger_alert(ALERT_ENGAGE)
+    ctrl.trigger_ecs_clip("wake")
+    for _ in range(5):
+      self.assertIsNone(ctrl.step())
+    self.assertEqual(tx, [])
+
+    # All 11 documented SP alerts exist in SP_ALERT_PATTERNS
+    self.assertEqual(len(SP_ALERT_PATTERNS), 11)
+    self.assertNotIn(ALERT_NONE, SP_ALERT_PATTERNS)
+
+  @unittest.skipUnless(_HAS_CAPNP, "requires capnp/cereal environment")
+  def test_soundd_cluster_chime_covers_all_sound_list_and_respects_quiet_mode(self):
+    from openpilot.selfdrive.ui.soundd import AudibleAlert, Soundd, sound_list
+    from openpilot.sunnypilot.mando_ecs.cluster_chime import SP_ALERT_PATTERNS
+
+    # Every single sound_list tone in soundd.py must have an explicit cluster chime pattern
+    for alert_enum in sound_list:
+      self.assertIn(int(alert_enum), SP_ALERT_PATTERNS, f"Missing cluster chime pattern for {alert_enum}")
+
+    s = Soundd()
+    tx: list[bool] = []
+    s.cluster_chime._send_fn = lambda active: (tx.append(active), True)[1]
+    s.cluster_chime.set_enabled(True)
+
+    # Normal mode: engage triggers cluster chime
+    s.enabled = False  # QuietMode disabled
+    s.update_alert(AudibleAlert.engage)
+    for _ in range(10):
+      s.cluster_chime.step()
+    self.assertEqual(tx, [True] * 4 + [False] * 4)
+
+    # QuietMode enabled: engage is suppressed, warningImmediate still chimes
+    tx.clear()
+    s.current_alert = AudibleAlert.none
+    s.enabled = True  # QuietMode enabled
+    s.update_alert(AudibleAlert.engage)
+    for _ in range(6):
+      s.cluster_chime.step()
+    self.assertEqual(tx, [])
+
+    s.update_alert(AudibleAlert.warningImmediate)
+    for _ in range(4):
+      s.cluster_chime.step()
+    self.assertEqual(tx, [True] * 4)
+    s.update_alert(AudibleAlert.none)
+    for _ in range(6):
+      s.cluster_chime.step()
+    self.assertEqual(tx, [True] * 4 + [False] * 4)
+
 
 if __name__ == "__main__":
   unittest.main()

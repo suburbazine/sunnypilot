@@ -18,6 +18,7 @@ from openpilot.common.hardware import HARDWARE
 
 from openpilot.sunnypilot.selfdrive.ui.quiet_mode import QuietMode
 from openpilot.sunnypilot.mando_ecs.can_bridge import ECS_SOUND_SOCK_PATH, EcsJsonReceiver
+from openpilot.sunnypilot.mando_ecs.cluster_chime import ClusterChimeController
 
 SAMPLE_RATE = 48000
 SAMPLE_BUFFER = 4096 # (approx 100ms)
@@ -97,6 +98,12 @@ class Soundd(QuietMode):
     self.current_ecs_frame = 0
     self.ecs_sound_rx: EcsJsonReceiver | None = None
     self._load_ecs_sounds()
+    self.cluster_chime = ClusterChimeController(enabled=self.params.get_bool("HyundaiClusterChime"))
+
+  def load_param(self) -> None:
+    super().load_param()
+    if self._frame % 20 == 0:  # 1.0 second
+      self.cluster_chime.set_enabled(self.params.get_bool("HyundaiClusterChime"))
 
   def _load_ecs_sounds(self):
     ecs_dir = os.path.join(BASEDIR, "openpilot/selfdrive/assets/sounds/ecs")
@@ -194,6 +201,7 @@ class Soundd(QuietMode):
     current_alert_played_once = self.current_alert == AudibleAlert.none or self.current_sound_frame >= len(self.loaded_sounds[self.current_alert])
     # let looping sounds finish the current loop instead of cutting off mid tone
     if new_alert == AudibleAlert.none and self.current_alert != AudibleAlert.none and sound_list[self.current_alert][1] is None:
+      self.cluster_chime.stop_looping()
       if current_alert_played_once:
         self.pending_stop = True
       else:
@@ -201,12 +209,16 @@ class Soundd(QuietMode):
         self.current_sound_frame = 0
       return
     self.pending_stop = False
+    if new_alert == AudibleAlert.none:
+      self.cluster_chime.stop_looping()
     if self.current_alert != new_alert and (new_alert != AudibleAlert.none or current_alert_played_once):
       if new_alert == AudibleAlert.warningImmediate:
         self.ramp_start_volume = self.current_volume
         self.ramp_start_time = time.monotonic()
       self.current_alert = new_alert
       self.current_sound_frame = 0
+      if new_alert != AudibleAlert.none and self.should_play_sound(new_alert):
+        self.cluster_chime.trigger_alert(int(new_alert))
 
   def get_audible_alert(self, sm):
     if sm.updated['selfdriveState']:
@@ -238,38 +250,45 @@ class Soundd(QuietMode):
     sm = messaging.SubMaster(['selfdriveState', 'selfdriveStateSP', 'soundPressure'])
     self.ecs_sound_rx = EcsJsonReceiver(ECS_SOUND_SOCK_PATH)
 
-    with self.get_stream(sd) as stream:
-      rk = Ratekeeper(20)
+    try:
+      with self.get_stream(sd) as stream:
+        rk = Ratekeeper(20)
 
-      cloudlog.info(f"soundd stream started: {stream.samplerate=} {stream.channels=} {stream.dtype=} {stream.device=}, {stream.blocksize=}")
-      while True:
-        sm.update(0)
+        cloudlog.info(f"soundd stream started: {stream.samplerate=} {stream.channels=} {stream.dtype=} {stream.device=}, {stream.blocksize=}")
+        while True:
+          sm.update(0)
 
-        self.load_param()
+          self.load_param()
 
-        if self.ecs_sound_rx is not None:
-          for req in self.ecs_sound_rx.drain():
-            clip = req.get("clip")
-            if isinstance(clip, str) and clip in self.ecs_sounds:
-              self.ecs_clip_queue.append(clip)
+          if self.ecs_sound_rx is not None:
+            for req in self.ecs_sound_rx.drain():
+              clip = req.get("clip")
+              if isinstance(clip, str) and clip in self.ecs_sounds:
+                self.ecs_clip_queue.append(clip)
+                if not self.should_play_sound(self.current_alert):
+                  self.cluster_chime.trigger_ecs_clip(clip)
 
-        # freeze volume during alerts or ECS voice clips to avoid mic feedback increasing volume
-        if sm.updated['soundPressure']:
-          self.spl_filter_weighted.update(sm["soundPressure"].soundPressureWeightedDb)
-          if self.current_alert == AudibleAlert.none and self.current_ecs_clip is None:
-            self.current_volume = self.calculate_volume(float(self.spl_filter_weighted.x))
+          # freeze volume during alerts or ECS voice clips to avoid mic feedback increasing volume
+          if sm.updated['soundPressure']:
+            self.spl_filter_weighted.update(sm["soundPressure"].soundPressureWeightedDb)
+            if self.current_alert == AudibleAlert.none and self.current_ecs_clip is None:
+              self.current_volume = self.calculate_volume(float(self.spl_filter_weighted.x))
 
-        self.get_audible_alert(sm)
+          self.get_audible_alert(sm)
 
-        # Ramp up immediate warning sound over 4s
-        if self.current_alert == AudibleAlert.warningImmediate:
-          elapsed = time.monotonic() - self.ramp_start_time
-          ramp_vol = float(np.interp(elapsed, [0, ALERT_RAMP_TIME], [self.ramp_start_volume, MAX_VOLUME]))
-          self.current_volume = max(self.current_volume, ramp_vol)
+          # Ramp up immediate warning sound over 4s
+          if self.current_alert == AudibleAlert.warningImmediate:
+            elapsed = time.monotonic() - self.ramp_start_time
+            ramp_vol = float(np.interp(elapsed, [0, ALERT_RAMP_TIME], [self.ramp_start_volume, MAX_VOLUME]))
+            self.current_volume = max(self.current_volume, ramp_vol)
 
-        rk.keep_time()
+          self.cluster_chime.step()
 
-        assert stream.active
+          rk.keep_time()
+
+          assert stream.active
+    finally:
+      self.cluster_chime.flush_off()
 
 
 def main():

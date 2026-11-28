@@ -24,6 +24,7 @@ from openpilot.selfdrive.car.helpers import convert_carControlSP, convert_to_cap
 
 from openpilot.sunnypilot.mads.helpers import set_alternative_experience, set_car_specific_params
 from openpilot.sunnypilot.selfdrive.car import interfaces as sunnypilot_interfaces
+from opendbc.car.hyundai.values import HyundaiFlags
 from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP
 from openpilot.sunnypilot.mando_ecs.can_bridge import EcsCanTxReceiver
 
@@ -181,7 +182,14 @@ class Car:
 
     self.is_metric = self.params.get_bool("IsMetric")
     self.initial_cruise_speed = self.params.get("InitialCruiseSpeedKph", return_default=True)
-    self.ecs_tx_rx = EcsCanTxReceiver() if (self.CP.brand == "hyundai" and bool(self.CP_SP.flags & HyundaiFlagsSP.MANDO_ECS.value)) else None
+    is_hyundai = self.CP.brand == "hyundai"
+    allow_ecs_ram = is_hyundai and bool(self.CP_SP.flags & HyundaiFlagsSP.MANDO_ECS.value)
+    allow_hda_chime = is_hyundai and not bool(self.CP.flags & (HyundaiFlags.CANFD | HyundaiFlags.SEND_LFA))
+    self.ecs_tx_rx = (
+      EcsCanTxReceiver(allow_ecs_ram=allow_ecs_ram, allow_hda_chime=allow_hda_chime)
+      if (allow_ecs_ram or allow_hda_chime)
+      else None
+    )
 
     # card is driven by can recv, expected at 100Hz
     self.rk = Ratekeeper(100, print_delay_threshold=None)
@@ -279,7 +287,7 @@ class Car:
       now_nanos = self.can_log_mono_time if REPLAY else int(time.monotonic() * 1e9)
       self.last_actuators_output, can_sends = self.CI.apply(CC, convert_carControlSP(CC_SP), now_nanos)
       if self.ecs_tx_rx is not None:
-        can_sends.extend(self.ecs_tx_rx.drain(max_frames=5))
+        can_sends.extend(self.ecs_tx_rx.drain(max_frames=8))
       self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
 
       self.CC_prev = CC

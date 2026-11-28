@@ -42,6 +42,8 @@ class TogglesLayoutMici(NavScroller):
                                           description="Automatically switch Mando ECS to Max Comfort while SP longitudinal is engaged.")
     mando_ecs_voice = BigParamControl("ecs voice commands", "MandoEcsVoiceEnabled",
                                       description="Offline voice control ('Suspension: Max Comfort / GT / Canyon / Track / Stiffer / Softer').")
+    cluster_chime_toggle = BigParamControl("cluster chime alerts", "HyundaiClusterChime",
+                                           description="Mirror sunnypilot onboard alerts and ECS voice cues through the vehicle instrument cluster speaker (0x485 HDA_Chime).")
 
 
     self._scroller.add_widgets([
@@ -55,6 +57,7 @@ class TogglesLayoutMici(NavScroller):
       mando_ecs_toggle,
       mando_ecs_auto_long,
       mando_ecs_voice,
+      cluster_chime_toggle,
       enable_openpilot,
     ])
 
@@ -68,6 +71,7 @@ class TogglesLayoutMici(NavScroller):
       ("MandoEcsEnabled", mando_ecs_toggle),
       ("MandoEcsAutoLong", mando_ecs_auto_long),
       ("MandoEcsVoiceEnabled", mando_ecs_voice),
+      ("HyundaiClusterChime", cluster_chime_toggle),
       ("OpenpilotEnabledToggle", enable_openpilot),
     )
 
