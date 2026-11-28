@@ -32,6 +32,7 @@ from openpilot.sunnypilot.mando_ecs.can_bridge import (
   EcsJsonReceiver,
   send_ecs_can_frame,
   send_ecs_sound_clip,
+  send_ecs_ui_toast,
 )
 from openpilot.sunnypilot.mando_ecs.protocol import (
   AutoTuneState,
@@ -178,8 +179,9 @@ class MandoEcsDaemon:
         addr = f.address
         dat = bytes(f.dat)
 
+        was_contended = self.contention.contended
         if self.contention.observe_can_frame(src, addr, now_s, own_tx_in_flight=self.own_tx_in_flight):
-          if not self.paused:
+          if not was_contended and not self.paused:
             cloudlog.warning(f"mando_ecsd: External ECS traffic on Bus 0 (0x{addr:03X}) — yielding for {self.contention.quiet_restart_s:.0f}s")
             self._save_state_params("ModuleMaster contention — yielding")
 
@@ -323,13 +325,24 @@ class MandoEcsDaemon:
       self._save_state_params(f"{self.active_mode.label} ({cal.overall_stiffness_pct}%) — {reason}")
     return ok
 
-  def _set_active_mode(self, mode: AutoTuneTargetMode, reason: str, speak: bool = False) -> None:
+  def _toast_state_and_suffix(self) -> tuple[str, str]:
+    if self.contention.contended:
+      return "queued", " • Queued (ModuleMaster)"
+    if not self.ecu_verified:
+      return "confirmed", " • Waiting for ECU"
+    return "confirmed", ""
+
+  def _set_active_mode(self, mode: AutoTuneTargetMode, reason: str, speak: bool = False, show_toast: bool = False) -> None:
     self.active_mode = mode
     self.tune_state = AutoTuneState(target_mode=mode, last_action_summary=reason)
     self.active_cal = baseline_for_mode(mode, self.trims)
     self.force_write_pending = True
     if speak:
       send_ecs_sound_clip(mode.sound_clip)
+    if show_toast or speak:
+      toast_state, suffix = self._toast_state_and_suffix()
+      subtitle = "Factory damping" if mode == AutoTuneTargetMode.STOCK else f"ECS {self.active_cal.overall_stiffness_pct}%"
+      send_ecs_ui_toast(mode.label.upper(), f"{subtitle}{suffix}", state=toast_state, duration_s=3.5)
     self._save_state_params(reason)
 
   def _handle_voice_commands(self) -> None:
@@ -338,6 +351,7 @@ class MandoEcsDaemon:
       clip = msg.get("sound_clip", "")
       summary = msg.get("summary", kind)
       long_active = bool(self.sm["carControl"].longActive) if self.sm.seen["carControl"] else False
+      toast_state, suffix = self._toast_state_and_suffix()
 
       if kind == "mode":
         mode = AutoTuneTargetMode.from_id(msg.get("mode"), AutoTuneTargetMode.ADAPTIVE_GT)
@@ -346,7 +360,7 @@ class MandoEcsDaemon:
           self.sp_session_override = True
         else:
           self.manual_mode = mode
-        self._set_active_mode(mode, f"Voice: {summary}", speak=True)
+        self._set_active_mode(mode, f"Voice: {summary}", speak=True, show_toast=True)
       elif kind == "trim":
         delta = msg.get("trim_delta") or {}
         self.trims = self.trims.add(
@@ -369,43 +383,56 @@ class MandoEcsDaemon:
         self.force_write_pending = True
         if clip:
           send_ecs_sound_clip(clip)
+        send_ecs_ui_toast(summary.upper(), f"{self.active_mode.label} • {self.active_cal.overall_stiffness_pct}%{suffix}", state=toast_state, duration_s=3.5)
         self._save_state_params(f"Voice trim: {summary}")
       elif kind == "reset_trim":
         self.trims = UserTrimOffsets()
         self.active_cal = baseline_for_mode(self.active_mode, self.trims)
         self.force_write_pending = True
         send_ecs_sound_clip("trim_reset")
+        send_ecs_ui_toast("TRIMS RESET", f"{self.active_mode.label} • {self.active_cal.overall_stiffness_pct}%{suffix}", state=toast_state, duration_s=3.5)
         self._save_state_params("Voice: trims reset")
       elif kind == "auto_long":
         self.auto_long_enabled = True
         self.sp_session_override = False
         self.paused = False
         if long_active:
-          self._set_active_mode(self.sp_long_mode, "Voice: Auto SP-Long Max Comfort", speak=False)
+          self._set_active_mode(self.sp_long_mode, "Voice: Auto SP-Long Max Comfort", speak=False, show_toast=False)
         send_ecs_sound_clip("auto_comfort")
+        send_ecs_ui_toast("AUTO COMFORT", f"SP-Long -> {self.sp_long_mode.label}{suffix}", state=toast_state, duration_s=3.5)
         self._save_state_params("Auto SP-Long Max Comfort enabled")
       elif kind == "pause":
         self.paused = True
         send_ecs_sound_clip("paused")
+        send_ecs_ui_toast("ECS PAUSED", "Auto-tuning paused", state="queued", duration_s=3.5)
         self._save_state_params("Voice: ECS tuning paused")
       elif kind == "resume":
         self.paused = False
         self.force_write_pending = True
         send_ecs_sound_clip("resumed")
+        send_ecs_ui_toast("ECS RESUMED", f"{self.active_mode.label} • {self.active_cal.overall_stiffness_pct}%{suffix}", state=toast_state, duration_s=3.5)
         self._save_state_params("Voice: ECS tuning resumed")
 
   def _update_imu_and_carstate(self) -> TelemetrySample:
     self.sm.update(0)
     if self.sm.updated["accelerometer"]:
-      acc = self.sm["accelerometer"].acceleration.v
-      if len(acc) >= 3:
-        # High-pass vertical axis around 1g (device-mounted IMU z or norm)
-        z = float(acc[2])
-        self.gravity_z_lp = 0.96 * self.gravity_z_lp + 0.04 * z
-        self.vert_heave_g = (z - self.gravity_z_lp) / GRAVITY_MPS2
+      acc_msg = self.sm["accelerometer"]
+      if acc_msg.which() == "acceleration":
+        acc = acc_msg.acceleration.v
+        if len(acc) >= 3:
+          # High-pass vertical axis around 1g (device-mounted IMU z or norm)
+          z = float(acc[2])
+          self.gravity_z_lp = 0.96 * self.gravity_z_lp + 0.04 * z
+          self.vert_heave_g = (z - self.gravity_z_lp) / GRAVITY_MPS2
     if self.sm.updated["gyroscope"]:
-      gyr = self.sm["gyroscope"].gyro.v
-      if len(gyr) >= 3:
+      gyr_msg = self.sm["gyroscope"]
+      gyr_which = gyr_msg.which()
+      gyr = None
+      if gyr_which == "gyro":
+        gyr = gyr_msg.gyro.v
+      elif gyr_which == "gyroUncalibrated":
+        gyr = gyr_msg.gyroUncalibrated.v
+      if gyr is not None and len(gyr) >= 3:
         self.roll_rate_deg_s = math.degrees(float(gyr[0]))
         self.pitch_rate_deg_s = math.degrees(float(gyr[1]))
 

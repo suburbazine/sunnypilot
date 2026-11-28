@@ -16,6 +16,7 @@ from openpilot.sunnypilot.mando_ecs.protocol import CAN_CAL_TX_ALL_IDS
 ECS_TX_SOCK_PATH = "/tmp/mando_ecs_tx.sock"
 ECS_CMD_SOCK_PATH = "/tmp/mando_ecs_cmd.sock"
 ECS_SOUND_SOCK_PATH = "/tmp/mando_ecs_sound.sock"
+ECS_UI_SOCK_PATH = "/tmp/mando_ecs_ui.sock"
 
 _FRAME_STRUCT = struct.Struct("<HB8s")  # uint16 addr, uint8 bus, 8-byte data
 
@@ -129,3 +130,21 @@ def send_ecs_sound_clip(clip_name: str, path: str = ECS_SOUND_SOCK_PATH) -> bool
   if not clip_name:
     return False
   return _send_dgram(path, json.dumps({"clip": clip_name}).encode("utf-8"))
+
+
+def send_ecs_ui_toast(
+  title: str,
+  subtitle: str = "",
+  state: str = "confirmed",
+  duration_s: float = 3.5,
+  path: str = ECS_UI_SOCK_PATH,
+) -> bool:
+  if not title:
+    return False
+  payload = {
+    "title": title,
+    "subtitle": subtitle,
+    "state": state,
+    "duration_s": float(duration_s),
+  }
+  return _send_dgram(path, json.dumps(payload).encode("utf-8"))

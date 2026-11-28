@@ -109,7 +109,18 @@ class Soundd(QuietMode):
         with wave.open(os.path.join(ecs_dir, fn), 'r') as wavefile:
           if wavefile.getnchannels() == 1 and wavefile.getsampwidth() == 2 and wavefile.getframerate() == SAMPLE_RATE:
             length = wavefile.getnframes()
-            self.ecs_sounds[fn[:-4]] = np.frombuffer(wavefile.readframes(length), dtype=np.int16).astype(np.float32) / (2**16 / 2)
+            samples = np.frombuffer(wavefile.readframes(length), dtype=np.int16).astype(np.float32) / (2**16 / 2)
+            peak = float(np.max(np.abs(samples))) if samples.size else 0.0
+            clip_name = fn[:-4]
+            if peak > 1e-4:
+              if clip_name == "wake":
+                # Pure chime: normalize directly to 95% full-scale
+                samples = samples * (0.95 / peak)
+              else:
+                # Spoken confirmation clips: gentle soft-limited loudness boost (~+7 dB RMS) for cabin clarity
+                drive = 2.4
+                samples = (np.tanh((samples / peak) * drive) / math.tanh(drive)) * 0.96
+            self.ecs_sounds[clip_name] = samples.astype(np.float32)
       except Exception:
         pass
 
@@ -152,22 +163,25 @@ class Soundd(QuietMode):
           self.current_alert = AudibleAlert.none
           self.pending_stop = False
           break
-    else:
-      if self.current_ecs_clip is None and self.ecs_clip_queue:
-        clip = self.ecs_clip_queue.popleft()
-        if clip in self.ecs_sounds:
-          self.current_ecs_clip = clip
-          self.current_ecs_frame = 0
-      if self.current_ecs_clip is not None:
-        clip_data = self.ecs_sounds[self.current_ecs_clip]
-        avail = clip_data.shape[0] - self.current_ecs_frame
-        n = min(avail, frames)
-        if n > 0:
-          ret[:n] = clip_data[self.current_ecs_frame:self.current_ecs_frame + n]
-          self.current_ecs_frame += n
-        if self.current_ecs_frame >= clip_data.shape[0]:
-          self.current_ecs_clip = None
-          self.current_ecs_frame = 0
+      return ret * self.current_volume
+
+    if self.current_ecs_clip is None and self.ecs_clip_queue:
+      clip = self.ecs_clip_queue.popleft()
+      if clip in self.ecs_sounds:
+        self.current_ecs_clip = clip
+        self.current_ecs_frame = 0
+    if self.current_ecs_clip is not None:
+      clip_data = self.ecs_sounds[self.current_ecs_clip]
+      avail = clip_data.shape[0] - self.current_ecs_frame
+      n = min(avail, frames)
+      if n > 0:
+        ret[:n] = clip_data[self.current_ecs_frame:self.current_ecs_frame + n]
+        self.current_ecs_frame += n
+      if self.current_ecs_frame >= clip_data.shape[0]:
+        self.current_ecs_clip = None
+        self.current_ecs_frame = 0
+      # Play Mando ECS voice wake/confirmation feedback at 100% volume for cabin intelligibility
+      return ret * MAX_VOLUME
 
     return ret * self.current_volume
 
@@ -239,10 +253,10 @@ class Soundd(QuietMode):
             if isinstance(clip, str) and clip in self.ecs_sounds:
               self.ecs_clip_queue.append(clip)
 
-        # freeze volume during alerts to avoid mic feedback increasing volume
+        # freeze volume during alerts or ECS voice clips to avoid mic feedback increasing volume
         if sm.updated['soundPressure']:
           self.spl_filter_weighted.update(sm["soundPressure"].soundPressureWeightedDb)
-          if self.current_alert == AudibleAlert.none:
+          if self.current_alert == AudibleAlert.none and self.current_ecs_clip is None:
             self.current_volume = self.calculate_volume(float(self.spl_filter_weighted.x))
 
         self.get_audible_alert(sm)

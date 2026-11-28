@@ -1,4 +1,7 @@
+import importlib.util
 import unittest
+
+_HAS_CAPNP = importlib.util.find_spec("capnp") is not None
 
 from openpilot.sunnypilot.mando_ecs.protocol import (
   AutoTuneState,
@@ -207,6 +210,118 @@ class TestMandoEcsProtocol(unittest.TestCase):
     self.assertEqual(chunks, [])
     self.assertTrue(fin)
     self.assertFalse(gate.active)
+
+  @unittest.skipUnless(_HAS_CAPNP, "requires capnp/cereal environment")
+  def test_post_wake_finalized_utterance_accepted_after_window(self):
+    from unittest.mock import patch
+    from openpilot.sunnypilot.mando_ecs.ecs_voiced import EcsVoiceDaemon
+
+    class _DummyParams:
+      def get_bool(self, k):
+        return True
+      def get(self, k):
+        return None
+
+    daemon = EcsVoiceDaemon(params=_DummyParams())
+    with patch("openpilot.sunnypilot.mando_ecs.ecs_voiced.send_ecs_sound_clip") as mock_snd, \
+         patch("openpilot.sunnypilot.mando_ecs.ecs_voiced.send_ecs_ui_toast") as mock_toast, \
+         patch("openpilot.sunnypilot.mando_ecs.ecs_voiced.send_ecs_command", return_value=True) as mock_cmd:
+      # Wake word arms at t=10.0 (window ends at 14.5)
+      w = daemon.process_transcript("suspension", now_s=10.0)
+      self.assertIsNotNone(w)
+      self.assertEqual(w.kind, "wake_only")
+      mock_snd.assert_called_with("wake")
+      mock_toast.assert_called()
+
+      # Utterance finalizes after hangover at t=15.4 (> armed_until): must still dispatch command!
+      c = daemon.process_transcript("track", now_s=15.4, finalized_utterance=True)
+      self.assertIsNotNone(c)
+      self.assertEqual(c.mode, AutoTuneTargetMode.TRACK)
+      mock_cmd.assert_called_once()
+
+      # Subsequent un-woken chatter must be ignored again
+      self.assertIsNone(daemon.process_transcript("track", now_s=20.0, finalized_utterance=True))
+
+  @unittest.skipUnless(_HAS_CAPNP, "requires capnp/cereal environment")
+  def test_mando_ecsd_handles_gyro_uncalibrated_union(self):
+    from types import SimpleNamespace
+    import math
+    from openpilot.sunnypilot.mando_ecs.mando_ecsd import MandoEcsDaemon
+
+    class _FakeSensorMsg:
+      def __init__(self, which_name, vec):
+        self._which = which_name
+        self._vec = vec
+      def which(self):
+        return self._which
+      @property
+      def acceleration(self):
+        if self._which != "acceleration":
+          raise RuntimeError("union mismatch: acceleration not set")
+        return SimpleNamespace(v=self._vec)
+      @property
+      def gyro(self):
+        if self._which != "gyro":
+          raise RuntimeError("union mismatch: gyro not set")
+        return SimpleNamespace(v=self._vec)
+      @property
+      def gyroUncalibrated(self):
+        if self._which != "gyroUncalibrated":
+          raise RuntimeError("union mismatch: gyroUncalibrated not set")
+        return SimpleNamespace(v=self._vec)
+
+    class _FakeSubMaster:
+      def __init__(self, msgs):
+        self._msgs = msgs
+        self.updated = {k: (k in msgs) for k in ("accelerometer", "gyroscope", "carState", "carControl")}
+        self.seen = {k: False for k in ("accelerometer", "gyroscope", "carState", "carControl")}
+      def update(self, timeout=0):
+        pass
+      def __getitem__(self, k):
+        return self._msgs[k]
+
+    daemon = object.__new__(MandoEcsDaemon)
+    daemon.gravity_z_lp = 9.80665
+    daemon.vert_heave_g = 0.0
+    daemon.roll_rate_deg_s = 0.0
+    daemon.pitch_rate_deg_s = 0.0
+    daemon.yaw_rate_deg_s = 0.0
+    daemon.lat_g = 0.0
+    daemon.long_g = 0.0
+    daemon.brake_psi = 0.0
+    daemon.wheel_speeds = [0.0, 0.0, 0.0, 0.0]
+    daemon.wheel_ripple_kmh = 0.0
+    daemon.rear_slip_pct = 0.0
+    daemon.steer_angle_deg = 0.0
+    daemon.steer_rate_deg_s = 0.0
+    daemon.pedal_pct = 0.0
+    daemon.tcs_active = False
+    daemon.sm = _FakeSubMaster({
+      "accelerometer": _FakeSensorMsg("acceleration", [0.0, 0.0, 9.80665]),
+      "gyroscope": _FakeSensorMsg("gyroUncalibrated", [0.1, -0.2, 0.0]),
+    })
+    sample = daemon._update_imu_and_carstate()
+    self.assertAlmostEqual(sample.roll_rate_deg_s, math.degrees(0.1), places=4)
+    self.assertAlmostEqual(sample.pitch_rate_deg_s, math.degrees(-0.2), places=4)
+
+  @unittest.skipUnless(_HAS_CAPNP, "requires capnp/cereal environment")
+  def test_soundd_ecs_clips_play_at_full_volume(self):
+    import numpy as np
+    from openpilot.selfdrive.ui.soundd import MAX_VOLUME, Soundd
+
+    s = Soundd()
+    self.assertIn("wake", s.ecs_sounds)
+    self.assertIn("track", s.ecs_sounds)
+    # Wake and spoken clips should be normalized near full scale
+    self.assertGreater(float(np.max(np.abs(s.ecs_sounds["wake"]))), 0.90)
+    self.assertGreater(float(np.sqrt(np.mean(s.ecs_sounds["track"] ** 2))), 0.18)
+    # Even when ambient current_volume is minimal (0.1), ECS clip plays at 100% (MAX_VOLUME)
+    s.current_volume = 0.1
+    s.ecs_clip_queue.append("wake")
+    out = s.get_sound_data(4096)
+    expected_peak = float(np.max(np.abs(s.ecs_sounds["wake"][:4096]))) * MAX_VOLUME
+    self.assertAlmostEqual(float(np.max(np.abs(out))), expected_peak, places=4)
+    self.assertGreater(float(np.max(np.abs(out))), 0.85)
 
 
 if __name__ == "__main__":

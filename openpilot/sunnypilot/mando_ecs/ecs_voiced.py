@@ -35,7 +35,7 @@ from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP
 from openpilot.cereal import custom, messaging
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
-from openpilot.sunnypilot.mando_ecs.can_bridge import send_ecs_command, send_ecs_sound_clip
+from openpilot.sunnypilot.mando_ecs.can_bridge import send_ecs_command, send_ecs_sound_clip, send_ecs_ui_toast
 from openpilot.sunnypilot.mando_ecs.protocol import VOICE_GRAMMAR_WORDS, VoiceBandGate, VoiceCommand, parse_voice_command
 
 
@@ -43,8 +43,15 @@ class EcsVoiceDaemon:
   def __init__(self, params: Params | None = None):
     self.params = params or Params()
     self.armed_until = 0.0
+    self.armed_utterance = False
     self.last_cmd_t = 0.0
     self.last_cmd_key = ""
+
+  def _arm_wake(self, now_s: float) -> None:
+    self.armed_until = now_s + WAKE_WINDOW_S
+    self.armed_utterance = True
+    send_ecs_sound_clip("wake")
+    send_ecs_ui_toast("SUSPENSION", "Listening for command...", state="listening", duration_s=WAKE_WINDOW_S)
 
   def _is_enabled(self) -> bool:
     if not self.params.get_bool("MandoEcsEnabled") or not self.params.get_bool("MandoEcsVoiceEnabled"):
@@ -58,17 +65,21 @@ class EcsVoiceDaemon:
         return False
     return True
 
-  def process_transcript(self, text: str, now_s: float) -> VoiceCommand | None:
+  def process_transcript(self, text: str, now_s: float, finalized_utterance: bool = False) -> VoiceCommand | None:
     if not text or not text.strip():
+      if finalized_utterance and now_s > self.armed_until:
+        self.armed_utterance = False
       return None
-    require_wake = now_s > self.armed_until
+    is_armed = (now_s <= self.armed_until) or (finalized_utterance and self.armed_utterance)
+    require_wake = not is_armed
     cmd = parse_voice_command(text, require_wake=require_wake)
+    if finalized_utterance and now_s > self.armed_until:
+      self.armed_utterance = False
     if cmd is None:
       return None
 
     if cmd.kind == "wake_only":
-      self.armed_until = now_s + WAKE_WINDOW_S
-      send_ecs_sound_clip("wake")
+      self._arm_wake(now_s)
       cloudlog.info("ecs_voiced: wake word detected, armed for command")
       return cmd
 
@@ -77,6 +88,7 @@ class EcsVoiceDaemon:
       return None
 
     self.armed_until = 0.0
+    self.armed_utterance = False
     self.last_cmd_t = now_s
     self.last_cmd_key = cmd_key
     payload = {
@@ -86,8 +98,12 @@ class EcsVoiceDaemon:
       "sound_clip": cmd.sound_clip,
       "summary": cmd.summary,
     }
-    send_ecs_command(payload)
-    cloudlog.info(f"ecs_voiced: dispatched '{text}' -> {cmd.summary}")
+    delivered = send_ecs_command(payload)
+    if delivered:
+      cloudlog.info(f"ecs_voiced: dispatched '{text}' -> {cmd.summary}")
+    else:
+      cloudlog.warning(f"ecs_voiced: mando_ecsd offline, could not dispatch '{text}' -> {cmd.summary}")
+      send_ecs_ui_toast("ECS OFFLINE", cmd.summary, state="error", duration_s=3.0)
     return cmd
 
   def run(self) -> None:
@@ -145,16 +161,15 @@ class EcsVoiceDaemon:
               partial = json.loads(rec.PartialResult()).get("partial", "").strip()
             except Exception:
               partial = ""
-            if partial == "suspension":
-              self.armed_until = now_s + WAKE_WINDOW_S
-              send_ecs_sound_clip("wake")
+            partial_words = [w for w in partial.split() if w != "[unk]"]
+            if partial_words == ["suspension"]:
+              self._arm_wake(now_s)
         if should_finalize:
           try:
             text = json.loads(rec.FinalResult()).get("text", "")
           except Exception:
             text = ""
-          if text:
-            self.process_transcript(text, now_s)
+          self.process_transcript(text, now_s, finalized_utterance=True)
 
 
 def main() -> None:
