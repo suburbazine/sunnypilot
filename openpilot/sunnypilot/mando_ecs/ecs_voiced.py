@@ -36,7 +36,7 @@ from openpilot.cereal import custom, messaging
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.mando_ecs.can_bridge import send_ecs_command, send_ecs_sound_clip
-from openpilot.sunnypilot.mando_ecs.protocol import VOICE_GRAMMAR_WORDS, VoiceCommand, parse_voice_command
+from openpilot.sunnypilot.mando_ecs.protocol import VOICE_GRAMMAR_WORDS, VoiceBandGate, VoiceCommand, parse_voice_command
 
 
 class EcsVoiceDaemon:
@@ -120,7 +120,8 @@ class EcsVoiceDaemon:
         time.sleep(10.0)
 
     audio_sock = messaging.sub_sock("rawAudioData", timeout=100)
-    cloudlog.info("ecs_voiced: offline voice listener active (wake word: 'suspension')")
+    gate = VoiceBandGate(sample_rate=SAMPLE_RATE)
+    cloudlog.info("ecs_voiced: offline voice listener active (300-3400Hz VAD + wake word 'suspension')")
 
     while True:
       msgs = messaging.drain_sock(audio_sock, wait_for_one=True)
@@ -129,16 +130,17 @@ class EcsVoiceDaemon:
         pcm = bytes(m.rawAudioData.data)
         if not pcm:
           continue
-        if rec.AcceptWaveform(pcm):
-          try:
-            text = json.loads(rec.Result()).get("text", "")
-          except Exception:
-            text = ""
-          if text:
-            self.process_transcript(text, now_s)
-        else:
-          # Immediate wake-chime when user pauses slightly after saying "suspension"
-          if now_s > self.armed_until:
+        armed = now_s <= self.armed_until
+        chunks, should_finalize = gate.process(pcm, now_s, force_open=armed)
+        for chunk in chunks:
+          if rec.AcceptWaveform(chunk):
+            try:
+              text = json.loads(rec.Result()).get("text", "")
+            except Exception:
+              text = ""
+            if text:
+              self.process_transcript(text, now_s)
+          elif now_s > self.armed_until:
             try:
               partial = json.loads(rec.PartialResult()).get("partial", "").strip()
             except Exception:
@@ -146,6 +148,13 @@ class EcsVoiceDaemon:
             if partial == "suspension":
               self.armed_until = now_s + WAKE_WINDOW_S
               send_ecs_sound_clip("wake")
+        if should_finalize:
+          try:
+            text = json.loads(rec.FinalResult()).get("text", "")
+          except Exception:
+            text = ""
+          if text:
+            self.process_transcript(text, now_s)
 
 
 def main() -> None:

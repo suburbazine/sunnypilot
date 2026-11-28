@@ -6,11 +6,14 @@ bus contention monitor.
 """
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 import math
 import re
 from typing import Sequence
+
+import numpy as np
 
 # Direct C-CAN Factory ECS ECU RAM Protocol (Bus 0 on Comma C4, 500 kbps)
 CAN_DAMPER_STATUS_ID = 0x167
@@ -1176,3 +1179,110 @@ def parse_voice_command(raw_text: str, require_wake: bool = True) -> VoiceComman
     return VoiceCommand(kind="mode", mode=AutoTuneTargetMode.STOCK, sound_clip="stock", summary="Stock suspension restored")
 
   return None
+
+
+# ------------------------------------------------------------------ Voice-Band Energy Gate (300–3400 Hz VAD)
+
+class VoiceBandGate:
+  """
+  Lightweight 300–3400 Hz voice-band energy gate with 500 ms pre-roll and 1.0 s hangover.
+  Filters out sub-300 Hz engine/exhaust/tire rumble and >3400 Hz wind hiss, keeping Vosk
+  idle during road noise so continuous CPU stays near ~1–2% of one core.
+  """
+
+  def __init__(
+    self,
+    sample_rate: int = 16000,
+    band_low_hz: float = 300.0,
+    band_high_hz: float = 3400.0,
+    pre_roll_chunks: int = 10,
+    hangover_s: float = 1.0,
+    min_speech_rms: float = 180.0,
+    trigger_ratio: float = 2.4,
+    hold_ratio: float = 1.6,
+  ):
+    self.sample_rate = sample_rate
+    self.band_low_hz = band_low_hz
+    self.band_high_hz = band_high_hz
+    self.hangover_s = hangover_s
+    self.min_speech_rms = min_speech_rms
+    self.trigger_ratio = trigger_ratio
+    self.hold_ratio = hold_ratio
+
+    self.pre_roll: deque[bytes] = deque(maxlen=pre_roll_chunks)
+    self.noise_floor: float | None = None
+    self.active = False
+    self.active_since = 0.0
+    self.last_voice_t = 0.0
+    self._cached_n = 0
+    self._cached_win: np.ndarray | None = None
+    self._cached_mask: np.ndarray | None = None
+
+  def voice_band_rms(self, pcm16: bytes) -> float:
+    samples = np.frombuffer(pcm16, dtype=np.int16).astype(np.float32)
+    n = samples.size
+    if n < 16:
+      return 0.0
+    if n != self._cached_n:
+      self._cached_n = n
+      self._cached_win = np.hanning(n).astype(np.float32)
+      freqs = np.fft.rfftfreq(n, d=1.0 / self.sample_rate)
+      self._cached_mask = (freqs >= self.band_low_hz) & (freqs <= self.band_high_hz)
+    assert self._cached_win is not None and self._cached_mask is not None
+    spec = np.fft.rfft(samples * self._cached_win)
+    band = spec[self._cached_mask]
+    if band.size == 0:
+      return 0.0
+    # Parseval-normalized RMS amplitude in int16 units for the 300..3400 Hz band
+    power = float(np.sum((band.real ** 2) + (band.imag ** 2))) * (2.0 / (n * n * 0.375))
+    return math.sqrt(max(0.0, power))
+
+  def process(self, pcm16: bytes, now_s: float, force_open: bool = False) -> tuple[list[bytes], bool]:
+    """
+    Feed one 16 kHz int16 PCM chunk.
+    Returns `(chunks_for_vosk, should_finalize)`.
+    """
+    rms = self.voice_band_rms(pcm16)
+    if self.noise_floor is None:
+      self.noise_floor = max(40.0, rms)
+
+    if force_open:
+      out = list(self.pre_roll) + [pcm16] if not self.active else [pcm16]
+      self.pre_roll.clear()
+      self.active = True
+      self.last_voice_t = now_s
+      return out, False
+
+    trig_thresh = max(self.min_speech_rms, self.noise_floor * self.trigger_ratio)
+    hold_thresh = max(self.min_speech_rms * 0.75, self.noise_floor * self.hold_ratio)
+
+    if not self.active:
+      if rms >= trig_thresh:
+        self.active = True
+        self.active_since = now_s
+        self.last_voice_t = now_s
+        out = list(self.pre_roll) + [pcm16]
+        self.pre_roll.clear()
+        return out, False
+      # Adapt ambient floor smoothly (faster down, slower up)
+      alpha = 0.10 if rms < self.noise_floor else 0.015
+      self.noise_floor = max(40.0, (1.0 - alpha) * self.noise_floor + alpha * rms)
+      self.pre_roll.append(pcm16)
+      return [], False
+
+    # Currently active: keep running through speech + hangover
+    if rms >= hold_thresh:
+      self.last_voice_t = now_s
+      # Slowly adapt floor if sustained > 4 s (e.g. steady cabin music/highway roar)
+      if (now_s - self.active_since) > 4.0:
+        self.noise_floor = max(40.0, 0.995 * self.noise_floor + 0.005 * rms)
+      return [pcm16], False
+
+    if (now_s - self.last_voice_t) < self.hangover_s:
+      return [pcm16], False
+
+    # Hangover elapsed: close gate and finalize Vosk utterance
+    self.active = False
+    self.pre_roll.clear()
+    self.pre_roll.append(pcm16)
+    return [], True

@@ -9,6 +9,7 @@ from openpilot.sunnypilot.mando_ecs.protocol import (
   ECS_ADDRESS_MAPS,
   TelemetrySample,
   UserTrimOffsets,
+  VoiceBandGate,
   baseline_for_mode,
   build_can_read_burst,
   build_can_write_burst,
@@ -179,6 +180,33 @@ class TestMandoEcsProtocol(unittest.TestCase):
     # Unsolicited 0x675 ACK (when C4 has no TX in flight) also detects external tuner
     self.assertTrue(mon.observe_can_frame(src=0, addr=CAN_CAL_RX_ACK_ID, now_s=60.0, own_tx_in_flight=False))
     self.assertTrue(mon.contended)
+
+  def test_voice_band_gate_rejects_rumble_and_flushes_preroll(self):
+    import numpy as np
+    gate = VoiceBandGate(sample_rate=16000, pre_roll_chunks=4, hangover_s=0.3)
+    t = np.arange(800, dtype=np.float32) / 16000.0
+    # Strong 100 Hz exhaust/tire rumble (outside 300-3400 Hz voice band) must NOT open gate
+    rumble = (2000.0 * np.sin(2.0 * np.pi * 100.0 * t)).astype(np.int16).tobytes()
+    for i in range(10):
+      chunks, fin = gate.process(rumble, now_s=i * 0.05)
+      self.assertEqual(chunks, [])
+      self.assertFalse(fin)
+
+    # 1000 Hz speech-band burst opens gate immediately and flushes 4 pre-roll chunks + current chunk = 5
+    voice = (1500.0 * np.sin(2.0 * np.pi * 1000.0 * t)).astype(np.int16).tobytes()
+    chunks, fin = gate.process(voice, now_s=1.0)
+    self.assertEqual(len(chunks), 5)
+    self.assertFalse(fin)
+    self.assertTrue(gate.active)
+
+    # Hangover keeps gate open briefly, then closes + requests finalize once speech ends
+    chunks, fin = gate.process(rumble, now_s=1.15)
+    self.assertEqual(len(chunks), 1)
+    self.assertFalse(fin)
+    chunks, fin = gate.process(rumble, now_s=1.40)
+    self.assertEqual(chunks, [])
+    self.assertTrue(fin)
+    self.assertFalse(gate.active)
 
 
 if __name__ == "__main__":
