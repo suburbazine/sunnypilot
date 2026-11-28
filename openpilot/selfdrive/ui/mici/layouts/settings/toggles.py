@@ -36,6 +36,12 @@ class TogglesLayoutMici(NavScroller):
     enable_openpilot = BigParamControl("enable sunnypilot", "OpenpilotEnabledToggle", toggle_callback=restart_needed_callback,
                                        description="Enable to use sunnypilot driver assistance.\n" +
                                                    "Disable to use your car's stock driver assistance.")
+    mando_ecs_toggle = BigParamControl("mando ecs suspension", "MandoEcsEnabled", toggle_callback=restart_needed_callback,
+                                       description="Direct C-CAN Mando ECS real-time damper tuning on supported HKG vehicles.")
+    mando_ecs_auto_long = BigParamControl("ecs sp-long max comfort", "MandoEcsAutoLong",
+                                          description="Automatically switch Mando ECS to Max Comfort while SP longitudinal is engaged.")
+    mando_ecs_voice = BigParamControl("ecs voice commands", "MandoEcsVoiceEnabled",
+                                      description="Offline voice control ('Suspension: Max Comfort / GT / Canyon / Track / Stiffer / Softer').")
 
 
     self._scroller.add_widgets([
@@ -46,6 +52,9 @@ class TogglesLayoutMici(NavScroller):
       always_on_dm_toggle,
       record_front,
       record_mic,
+      mando_ecs_toggle,
+      mando_ecs_auto_long,
+      mando_ecs_voice,
       enable_openpilot,
     ])
 
@@ -56,10 +65,14 @@ class TogglesLayoutMici(NavScroller):
       ("AlwaysOnDM", always_on_dm_toggle),
       ("RecordFront", record_front),
       ("RecordAudio", record_mic),
+      ("MandoEcsEnabled", mando_ecs_toggle),
+      ("MandoEcsAutoLong", mando_ecs_auto_long),
+      ("MandoEcsVoiceEnabled", mando_ecs_voice),
       ("OpenpilotEnabledToggle", enable_openpilot),
     )
 
     enable_openpilot.set_enabled(lambda: not ui_state.engaged)
+    mando_ecs_toggle.set_enabled(lambda: not ui_state.engaged)
     record_front.set_enabled(False if ui_state.params.get_bool("RecordFrontLock") else (lambda: not ui_state.engaged))
     record_mic.set_enabled(lambda: not ui_state.engaged)
 

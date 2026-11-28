@@ -185,6 +185,8 @@ procs += [
   PythonProcess("mapd_manager", "openpilot.sunnypilot.mapd.mapd_manager", always_run),
 
   PythonProcess("gps_fuser", "openpilot.sunnypilot.selfdrive.locationd.gps_fuser", only_onroad),
+  PythonProcess("mando_ecsd", "openpilot.sunnypilot.mando_ecs.mando_ecsd", only_onroad),
+  PythonProcess("ecs_voiced", "openpilot.sunnypilot.mando_ecs.ecs_voiced", iscar),
 ]
 
 if os.path.exists("../../sunnypilot/sunnylink/uploader.py"):
