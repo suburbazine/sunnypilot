@@ -439,7 +439,8 @@ class MandoEcsDaemon:
     speed_kmh = float(self.sm["carState"].vEgo * 3.6) if self.sm.seen["carState"] else (sum(self.wheel_speeds) * 0.25)
     if self.sm.seen["carState"]:
       cs = self.sm["carState"]
-      self.pedal_pct = float(cs.gas) * 100.0
+      gas_val = float(cs.deprecated.gas) if cs.deprecated.gas > 0.0 else (1.0 if cs.gasPressed else 0.0)
+      self.pedal_pct = gas_val * 100.0
       self.tcs_active = bool(cs.espActive)
     return TelemetrySample(
       speed_kmh=speed_kmh,

@@ -274,7 +274,7 @@ class TestMandoEcsProtocol(unittest.TestCase):
       def __init__(self, msgs):
         self._msgs = msgs
         self.updated = {k: (k in msgs) for k in ("accelerometer", "gyroscope", "carState", "carControl")}
-        self.seen = {k: False for k in ("accelerometer", "gyroscope", "carState", "carControl")}
+        self.seen = {k: (k in msgs) for k in ("accelerometer", "gyroscope", "carState", "carControl")}
       def update(self, timeout=0):
         pass
       def __getitem__(self, k):
@@ -299,10 +299,13 @@ class TestMandoEcsProtocol(unittest.TestCase):
     daemon.sm = _FakeSubMaster({
       "accelerometer": _FakeSensorMsg("acceleration", [0.0, 0.0, 9.80665]),
       "gyroscope": _FakeSensorMsg("gyroUncalibrated", [0.1, -0.2, 0.0]),
+      "carState": SimpleNamespace(vEgo=10.0, gasPressed=True, espActive=False, deprecated=SimpleNamespace(gas=0.25)),
     })
     sample = daemon._update_imu_and_carstate()
     self.assertAlmostEqual(sample.roll_rate_deg_s, math.degrees(0.1), places=4)
     self.assertAlmostEqual(sample.pitch_rate_deg_s, math.degrees(-0.2), places=4)
+    self.assertAlmostEqual(sample.pedal_pct, 25.0, places=4)
+    self.assertAlmostEqual(sample.speed_kmh, 36.0, places=4)
 
   @unittest.skipUnless(_HAS_CAPNP, "requires capnp/cereal environment")
   def test_soundd_ecs_clips_play_at_full_volume(self):
