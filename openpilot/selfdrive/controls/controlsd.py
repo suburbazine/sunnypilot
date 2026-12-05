@@ -554,6 +554,8 @@ class Controls(ControlsExt):
       cs.ufAccelCmd = float(self.LoC.pid.f)
       cs.forceDecel = force_decel
       self.pm.send('controlsState', cs_send.to_bytes())
+      if hasattr(cs_send, 'clear_write_flag'):
+        cs_send.clear_write_flag()
     else:
       dat = messaging.new_message('controlsState')
       dat.valid = can_valid

@@ -217,3 +217,5 @@ class ControlsExt(ModelStateBase):
     cc_sp_send.logMonoTime = time.monotonic_ns()
     cc_sp_send.valid = sm['carState'].canValid if can_valid is None else can_valid
     pm.send('carControlSP', cc_sp_send.to_bytes())
+    if hasattr(cc_sp_send, 'clear_write_flag'):
+      cc_sp_send.clear_write_flag()

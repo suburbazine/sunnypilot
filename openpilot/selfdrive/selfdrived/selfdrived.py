@@ -965,6 +965,8 @@ class SelfdriveD:
         self._ss_scalars = scalars
 
     self.pm.send('selfdriveState', ss_msg.to_bytes())
+    if hasattr(ss_msg, 'clear_write_flag'):
+      ss_msg.clear_write_flag()
 
     frame = self.sm.frame
     on_interval = (frame % _ONROAD_EVENTS_INTERVAL) == 0
@@ -1023,6 +1025,8 @@ class SelfdriveD:
         self._ss_sp_state = sp_state
 
     self.pm.send('selfdriveStateSP', ss_sp_msg.to_bytes())
+    if hasattr(ss_sp_msg, 'clear_write_flag'):
+      ss_sp_msg.clear_write_flag()
 
     # onroadEventsSP - logged every second or on change
     events_sp_names = self.events_sp.names

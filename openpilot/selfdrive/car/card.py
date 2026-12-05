@@ -327,6 +327,8 @@ class Car:
       cs_sp_send._set_by_field(self._ev_valid_f, can_valid)
       self._cs_sp_msg._set_by_field(self._cs_sp_speed_limit_f, CS_SP.speedLimit)
       pm.send('carStateSP', cs_sp_send.to_bytes())
+      if hasattr(cs_sp_send, 'clear_write_flag'):
+        cs_sp_send.clear_write_flag()
     else:
       cs_sp_send = messaging.new_message('carStateSP')
       cs_sp_send.valid = can_valid
