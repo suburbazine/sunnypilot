@@ -13,81 +13,106 @@ EventName = log.OnroadEvent.EventName
 NetworkLocation = structs.CarParams.NetworkLocation
 
 
+_STEER_UNPRESSED_THRESH = int(1.5 / DT_CTRL)
+_BRAND_SPECIFIC_EVENTS = frozenset(('chrysler', 'honda', 'toyota', 'gm', 'volkswagen'))
+
+
 class CarEvents:
   def __init__(self, CP: structs.CarParams):
     self.CP = CP
+
+    self._brand = CP.brand
+    self._is_body_or_mock = self._brand in ('body', 'mock')
+    self._has_brand_events = self._brand in _BRAND_SPECIFIC_EVENTS
+    self._drivable_gears = frozenset(interfaces[CP.carFingerprint].DRIVABLE_GEARS) if not self._is_body_or_mock else frozenset()
+    self._pcm_cruise = bool(CP.pcmCruise)
+    self._openpilot_long = bool(CP.openpilotLongitudinalControl)
+    self._min_enable_speed = float(CP.minEnableSpeed)
+    self._min_steer_speed = float(CP.minSteerSpeed)
+    self._pcm_enable = self._pcm_cruise and self._brand != 'honda'
+    self._allow_button_cancel = (self._brand != 'hyundai') or (not self._pcm_cruise)
+    self._toyota_hybrid = bool(CP.flags & ToyotaFlags.HYBRID.value)
+    self._gm_fwd_camera = CP.networkLocation == NetworkLocation.fwdCamera
 
     self.steering_unpressed = 0
     self.low_speed_alert = False
     self.no_steer_warning = False
     self.silent_steer_warning = True
 
-  def update(self, CS: car.CarState, CS_prev: car.CarState, CC: car.CarControl):
-    if self.CP.brand in ('body', 'mock'):
-      return Events()
+  def update(self, CS: car.CarState, CS_prev: car.CarState, CC: car.CarControl, events: Events | None = None):
+    if self._is_body_or_mock:
+      return Events() if events is None else events
 
-    events = self.create_common_events(CS, CS_prev)
+    events = self.create_common_events(CS, CS_prev, events=events)
 
-    if self.CP.brand == 'chrysler':
+    if not self._has_brand_events:
+      return events
+
+    brand = self._brand
+    if brand == 'chrysler':
       # Low speed steer alert hysteresis logic
-      if self.CP.minSteerSpeed > 0. and CS.vEgo < (self.CP.minSteerSpeed + 0.5):
+      v_ego = CS.vEgo
+      if self._min_steer_speed > 0. and v_ego < (self._min_steer_speed + 0.5):
         self.low_speed_alert = True
-      elif CS.vEgo > (self.CP.minSteerSpeed + 1.):
+      elif v_ego > (self._min_steer_speed + 1.):
         self.low_speed_alert = False
       if self.low_speed_alert:
         events.add(EventName.belowSteerSpeed)
 
-    elif self.CP.brand == 'honda':
-      if self.CP.pcmCruise and CS.vEgo < self.CP.minEnableSpeed:
+    elif brand == 'honda':
+      v_ego = CS.vEgo
+      if self._pcm_cruise and v_ego < self._min_enable_speed:
         events.add(EventName.belowEngageSpeed)
 
-      if self.CP.pcmCruise:
+      if self._pcm_cruise:
+        cs_enabled = CS.cruiseState.enabled
         # we engage when pcm is active (rising edge)
-        if CS.cruiseState.enabled and not CS_prev.cruiseState.enabled:
+        if cs_enabled and not CS_prev.cruiseState.enabled:
           events.add(EventName.pcmEnable)
-        elif not CS.cruiseState.enabled and (CC.actuators.accel >= 0. or not self.CP.openpilotLongitudinalControl):
+        elif not cs_enabled and (not self._openpilot_long or CC.actuators.accel >= 0.):
           # it can happen that car cruise disables while comma system is enabled: need to
           # keep braking if needed or if the speed is very low
-          if CS.vEgo < self.CP.minEnableSpeed + 2.:
+          if v_ego < self._min_enable_speed + 2.:
             # non loud alert if cruise disables below 25mph as expected (+ a little margin)
             events.add(EventName.speedTooLow)
           else:
             events.add(EventName.cruiseDisabled)
-      if self.CP.minEnableSpeed > 0 and CS.vEgo < 0.001:
+      if self._min_enable_speed > 0 and v_ego < 0.001:
         events.add(EventName.manualRestart)
 
-      if CS.brakeHoldActive and CS.blockPcmEnable: # set by Nidec Hybrid which cannot resume from brakehold
+      if CS.brakeHoldActive and CS.blockPcmEnable:  # set by Nidec Hybrid which cannot resume from brakehold
         events.add(EventName.belowEngageSpeed)
 
-    elif self.CP.brand == 'toyota':
+    elif brand == 'toyota':
       # TODO: when we check for unexpected disengagement, check gear not S1, S2, S3
-      if self.CP.openpilotLongitudinalControl:
+      if self._openpilot_long:
         # Only can leave standstill when planner wants to move
-        if CS.cruiseState.standstill and not CS.brakePressed and (CC.cruiseControl.resume or self.CP.flags & ToyotaFlags.HYBRID.value):
+        if CS.cruiseState.standstill and not CS.brakePressed and (self._toyota_hybrid or CC.cruiseControl.resume):
           events.add(EventName.resumeRequired)
-        if CS.vEgo < self.CP.minEnableSpeed:
+        v_ego = CS.vEgo
+        if v_ego < self._min_enable_speed:
           events.add(EventName.belowEngageSpeed)
           if CC.actuators.accel > 0.3:
             # some margin on the actuator to not false trigger cancellation while stopping
             events.add(EventName.speedTooLow)
-          if CS.vEgo < 0.001:
+          if v_ego < 0.001:
             # while in standstill, send a user alert
             events.add(EventName.manualRestart)
 
-    elif self.CP.brand == 'gm':
+    elif brand == 'gm':
       # Enabling at a standstill with brake is allowed
       # TODO: verify 17 Volt can enable for the first time at a stop and allow for all GMs
-      if CS.vEgo < self.CP.minEnableSpeed and not (CS.standstill and CS.brakePressed and
-                                                   self.CP.networkLocation == NetworkLocation.fwdCamera):
+      if CS.vEgo < self._min_enable_speed and not (self._gm_fwd_camera and CS.standstill and CS.brakePressed):
         events.add(EventName.belowEngageSpeed)
       if CS.cruiseState.standstill:
         events.add(EventName.resumeRequired)
 
-    elif self.CP.brand == 'volkswagen':
-      if self.CP.openpilotLongitudinalControl:
-        if CS.vEgo < self.CP.minEnableSpeed + 0.5:
+    elif brand == 'volkswagen':
+      if self._openpilot_long:
+        v_ego = CS.vEgo
+        if v_ego < self._min_enable_speed + 0.5:
           events.add(EventName.belowEngageSpeed)
-        if CC.enabled and CS.vEgo < self.CP.minEnableSpeed:
+        if v_ego < self._min_enable_speed and CC.enabled:
           events.add(EventName.speedTooLow)
 
       # TODO: this needs to be implemented generically in carState struct
@@ -96,98 +121,105 @@ class CarEvents:
 
     return events
 
-  def create_common_events(self, CS: structs.CarState, CS_prev: car.CarState):
-    events = Events()
+  def create_common_events(self, CS: structs.CarState, CS_prev: car.CarState, events: Events | None = None):
+    if events is None:
+      events = Events()
 
-    CI = interfaces[self.CP.carFingerprint]
-    # TODO: cleanup the honda-specific logic
-    pcm_enable = self.CP.pcmCruise and self.CP.brand != 'honda'
-    # TODO: on some hyundai cars, the cancel button is also the pause/resume button,
-    # so only use it for cancel when running openpilot longitudinal
-    allow_button_cancel = self.CP.brand != 'hyundai'
+    add_event = events.add
 
     if CS.doorOpen:
-      events.add(EventName.doorOpen)
+      add_event(EventName.doorOpen)
     if CS.seatbeltUnlatched:
-      events.add(EventName.seatbeltNotLatched)
-    if CS.gearShifter != GearShifter.drive and CS.gearShifter not in CI.DRIVABLE_GEARS:
-      events.add(EventName.wrongGear)
-    if CS.gearShifter == GearShifter.reverse:
-      events.add(EventName.reverseGear)
-    if not CS.cruiseState.available:
-      events.add(EventName.wrongCarMode)
+      add_event(EventName.seatbeltNotLatched)
+
+    gear = CS.gearShifter
+    if gear != GearShifter.drive and gear not in self._drivable_gears:
+      add_event(EventName.wrongGear)
+    if gear == GearShifter.reverse:
+      add_event(EventName.reverseGear)
+
+    cruise_state = CS.cruiseState
+    if not cruise_state.available:
+      add_event(EventName.wrongCarMode)
     if CS.espDisabled:
-      events.add(EventName.espDisabled)
+      add_event(EventName.espDisabled)
     if CS.espActive:
-      events.add(EventName.espActive)
+      add_event(EventName.espActive)
     if CS.stockFcw:
-      events.add(EventName.stockFcw)
+      add_event(EventName.stockFcw)
     if CS.stockAeb:
-      events.add(EventName.stockAeb)
+      add_event(EventName.stockAeb)
     if CS.stockLkas:
-      events.add(EventName.stockLkas)
+      add_event(EventName.stockLkas)
     if CS.vEgo > MAX_CTRL_SPEED:
-      events.add(EventName.speedTooHigh)
-    if CS.cruiseState.nonAdaptive:
-      events.add(EventName.wrongCruiseMode)
-    if CS.brakeHoldActive and self.CP.openpilotLongitudinalControl:
-      events.add(EventName.brakeHold)
+      add_event(EventName.speedTooHigh)
+    if cruise_state.nonAdaptive:
+      add_event(EventName.wrongCruiseMode)
+    if self._openpilot_long and CS.brakeHoldActive:
+      add_event(EventName.brakeHold)
     if CS.parkingBrake:
-      events.add(EventName.parkBrake)
+      add_event(EventName.parkBrake)
     if CS.accFaulted:
-      events.add(EventName.accFaulted)
+      add_event(EventName.accFaulted)
     if CS.carNotReady:
-      events.add(EventName.carNotReady)
-    if CS.steeringPressed:
-      events.add(EventName.steerOverride)
+      add_event(EventName.carNotReady)
+
+    steering_pressed = CS.steeringPressed
+    if steering_pressed:
+      add_event(EventName.steerOverride)
     if CS.steeringDisengage and not CS_prev.steeringDisengage:
-      events.add(EventName.steerDisengage)
+      add_event(EventName.steerDisengage)
     if CS.brakePressed and CS.standstill:
-      events.add(EventName.preEnableStandstill)
+      add_event(EventName.preEnableStandstill)
     if CS.gasPressed:
-      events.add(EventName.gasPressedOverride)
+      add_event(EventName.gasPressedOverride)
     if CS.vehicleSensorsInvalid:
-      events.add(EventName.vehicleSensorsInvalid)
+      add_event(EventName.vehicleSensorsInvalid)
     if CS.invalidLkasSetting:
-      events.add(EventName.invalidLkasSetting)
+      add_event(EventName.invalidLkasSetting)
     if CS.lowSpeedAlert:
-      events.add(EventName.belowSteerSpeed)
+      add_event(EventName.belowSteerSpeed)
     if CS.buttonEnable:
-      events.add(EventName.buttonEnable)
+      add_event(EventName.buttonEnable)
 
     # Handle cancel button presses
-    for b in CS.buttonEvents:
-      # Disable on rising and falling edge of cancel for both stock and OP long
-      # TODO: only check the cancel button with openpilot longitudinal on all brands to match panda safety
-      if b.type == ButtonType.cancel and (allow_button_cancel or not self.CP.pcmCruise):
-        events.add(EventName.buttonCancel)
+    if self._allow_button_cancel:
+      button_events = CS.buttonEvents
+      if len(button_events) > 0:
+        for b in button_events:
+          # Disable on rising and falling edge of cancel for both stock and OP long
+          # TODO: only check the cancel button with openpilot longitudinal on all brands to match panda safety
+          if b.type == ButtonType.cancel:
+            add_event(EventName.buttonCancel)
 
     # Handle permanent and temporary steering faults
-    self.steering_unpressed = 0 if CS.steeringPressed else self.steering_unpressed + 1
+    self.steering_unpressed = 0 if steering_pressed else self.steering_unpressed + 1
     if CS.steerFaultTemporary:
-      if CS.steeringPressed and (not CS_prev.steerFaultTemporary or self.no_steer_warning):
+      if steering_pressed and (self.no_steer_warning or not CS_prev.steerFaultTemporary):
         self.no_steer_warning = True
       else:
         self.no_steer_warning = False
 
         # if the user overrode recently, show a less harsh alert
-        if self.silent_steer_warning or CS.standstill or self.steering_unpressed < int(1.5 / DT_CTRL):
+        if self.silent_steer_warning or self.steering_unpressed < _STEER_UNPRESSED_THRESH or CS.standstill:
           self.silent_steer_warning = True
-          events.add(EventName.steerTempUnavailableSilent)
+          add_event(EventName.steerTempUnavailableSilent)
         else:
-          events.add(EventName.steerTempUnavailable)
+          add_event(EventName.steerTempUnavailable)
     else:
       self.no_steer_warning = False
       self.silent_steer_warning = False
     if CS.steerFaultPermanent:
-      events.add(EventName.steerUnavailable)
+      add_event(EventName.steerUnavailable)
 
     # we engage when pcm is active (rising edge)
     # enabling can optionally be blocked by the car interface
-    if pcm_enable:
-      if CS.cruiseState.enabled and not CS_prev.cruiseState.enabled and not CS.blockPcmEnable:
-        events.add(EventName.pcmEnable)
-      elif not CS.cruiseState.enabled:
-        events.add(EventName.pcmDisable)
+    if self._pcm_enable:
+      cs_enabled = cruise_state.enabled
+      if cs_enabled:
+        if not CS_prev.cruiseState.enabled and not CS.blockPcmEnable:
+          add_event(EventName.pcmEnable)
+      else:
+        add_event(EventName.pcmDisable)
 
     return events

@@ -1,9 +1,14 @@
 import math
-import numpy as np
 
 from opendbc.car.structs import car
 from openpilot.common.constants import CV
 from openpilot.sunnypilot.selfdrive.car.cruise_ext import VCruiseHelperSP
+
+try:
+  from openpilot.common.fast_math import clip as _clip
+except ImportError:
+  def _clip(x: float, lo: float, hi: float) -> float:
+    return lo if x < lo else (hi if x > hi else x)
 
 
 # WARNING: this value was determined based on the model's training distribution,
@@ -26,16 +31,22 @@ CRUISE_INTERVAL_SIGN = {
   ButtonType.accelCruise: +1,
   ButtonType.decelCruise: -1,
 }
+_ENABLE_RESUME_BUTTONS = (ButtonType.accelCruise, ButtonType.resumeCruise)
+_GAS_SET_BUTTONS = (ButtonType.decelCruise, ButtonType.setCruise)
+_DECEL_CRUISE = ButtonType.decelCruise
+_ACCEL_CRUISE = ButtonType.accelCruise
 
 
 class VCruiseHelper(VCruiseHelperSP):
   def __init__(self, CP, CP_SP):
     VCruiseHelperSP.__init__(self, CP, CP_SP)
     self.CP = CP
+    self._pcm_cruise = bool(CP.pcmCruise)
+    self._non_pcm_or_sp = (not self._pcm_cruise) or (not self._pcm_cruise_speed)
     self.v_cruise_kph = V_CRUISE_UNSET
     self.v_cruise_cluster_kph = V_CRUISE_UNSET
     self.v_cruise_kph_last = 0
-    self.button_timers = {ButtonType.decelCruise: 0, ButtonType.accelCruise: 0}
+    self.button_timers = {_DECEL_CRUISE: 0, _ACCEL_CRUISE: 0}
     self.button_change_states = {btn: {"standstill": False, "enabled": False} for btn in self.button_timers}
 
   @property
@@ -47,34 +58,47 @@ class VCruiseHelper(VCruiseHelperSP):
 
     self.get_minimum_set_speed(is_metric)
 
-    _enabled = self.update_enabled_state(CS, enabled)
+    button_events = CS.buttonEvents if self._non_pcm_or_sp else None
+    _enabled = self.update_enabled_state(CS, enabled, button_events=button_events)
 
-    if CS.cruiseState.available:
-      if not self.CP.pcmCruise or (not self.CP_SP.pcmCruiseSpeed and _enabled):
+    cruise_state = CS.cruiseState
+    if cruise_state.available:
+      if not self._pcm_cruise or (not self._pcm_cruise_speed and _enabled):
         # if stock cruise is completely disabled, then we can use our own set speed logic
-        self._update_v_cruise_non_pcm(CS, _enabled, is_metric)
+        self._update_v_cruise_non_pcm(CS, _enabled, is_metric, button_events=button_events, cruise_state=cruise_state)
         self.update_speed_limit_assist_v_cruise_non_pcm()
         self.v_cruise_cluster_kph = self.v_cruise_kph
       else:
-        self.v_cruise_kph = CS.cruiseState.speed * CV.MS_TO_KPH
-        self.v_cruise_cluster_kph = CS.cruiseState.speedCluster * CV.MS_TO_KPH
-        if CS.cruiseState.speed == 0:
+        cs_speed = cruise_state.speed
+        if cs_speed == 0:
           self.v_cruise_kph = V_CRUISE_UNSET
           self.v_cruise_cluster_kph = V_CRUISE_UNSET
-        elif CS.cruiseState.speed == -1:
+        elif cs_speed == -1:
           self.v_cruise_kph = -1
           self.v_cruise_cluster_kph = -1
+        else:
+          self.v_cruise_kph = cs_speed * CV.MS_TO_KPH
+          self.v_cruise_cluster_kph = cruise_state.speedCluster * CV.MS_TO_KPH
     else:
       self.v_cruise_kph = V_CRUISE_UNSET
       self.v_cruise_cluster_kph = V_CRUISE_UNSET
 
-    if not self.CP.pcmCruise or not self.CP_SP.pcmCruiseSpeed:
-      self.update_button_timers(CS, enabled)
+    if self._non_pcm_or_sp:
+      self.update_button_timers(CS, enabled, button_events=button_events, cruise_state=cruise_state)
 
-  def _update_v_cruise_non_pcm(self, CS, enabled, is_metric):
+  def _update_v_cruise_non_pcm(self, CS, enabled, is_metric, button_events=None, cruise_state=None):
     # handle button presses. TODO: this should be in state_control, but a decelCruise press
     # would have the effect of both enabling and changing speed is checked after the state transition
     if not enabled:
+      return
+
+    if button_events is None:
+      button_events = CS.buttonEvents
+    has_events = len(button_events) > 0
+    button_timers = self.button_timers
+    t_decel = button_timers[_DECEL_CRUISE]
+    t_accel = button_timers[_ACCEL_CRUISE]
+    if not has_events and t_decel == 0 and t_accel == 0:
       return
 
     long_press = False
@@ -82,29 +106,36 @@ class VCruiseHelper(VCruiseHelperSP):
 
     v_cruise_delta = 1. if is_metric else IMPERIAL_INCREMENT
 
-    for b in CS.buttonEvents:
-      if b.type.raw in self.button_timers and not b.pressed:
-        if self.button_timers[b.type.raw] > CRUISE_LONG_PRESS:
-          return  # end long press
-        button_type = b.type.raw
-        break
-    else:
-      for k, timer in self.button_timers.items():
-        if timer and timer % CRUISE_LONG_PRESS == 0:
-          button_type = k
-          long_press = True
+    if has_events:
+      for b in button_events:
+        b_raw = b.type.raw
+        if b_raw in button_timers and not b.pressed:
+          if button_timers[b_raw] > CRUISE_LONG_PRESS:
+            return  # end long press
+          button_type = b_raw
           break
+
+    if button_type is None:
+      if t_decel and t_decel % CRUISE_LONG_PRESS == 0:
+        button_type = _DECEL_CRUISE
+        long_press = True
+      elif t_accel and t_accel % CRUISE_LONG_PRESS == 0:
+        button_type = _ACCEL_CRUISE
+        long_press = True
 
     if button_type is None:
       return
 
     # Don't adjust speed when pressing resume to exit standstill
-    cruise_standstill = self.button_change_states[button_type]["standstill"] or CS.cruiseState.standstill
-    if button_type == ButtonType.accelCruise and cruise_standstill:
+    btn_state = self.button_change_states[button_type]
+    if cruise_state is None:
+      cruise_state = CS.cruiseState
+    cruise_standstill = btn_state["standstill"] or cruise_state.standstill
+    if button_type == _ACCEL_CRUISE and cruise_standstill:
       return
 
     # Don't adjust speed if we've enabled since the button was depressed (some ports enable on rising edge)
-    if not self.button_change_states[button_type]["enabled"]:
+    if not btn_state["enabled"]:
       return
 
     # Speed Limit Assist for Non PCM long cars.
@@ -120,31 +151,41 @@ class VCruiseHelper(VCruiseHelperSP):
       self.v_cruise_kph += v_cruise_delta * CRUISE_INTERVAL_SIGN[button_type]
 
     # If set is pressed while overriding, clip cruise speed to minimum of vEgo
-    if CS.gasPressed and button_type in (ButtonType.decelCruise, ButtonType.setCruise):
+    if CS.gasPressed and button_type in _GAS_SET_BUTTONS:
       self.v_cruise_kph = max(self.v_cruise_kph, CS.vEgo * CV.MS_TO_KPH)
 
-    self.v_cruise_kph = np.clip(round(self.v_cruise_kph, 1), self.v_cruise_min, V_CRUISE_MAX)
+    self.v_cruise_kph = float(_clip(round(self.v_cruise_kph, 1), self.v_cruise_min, V_CRUISE_MAX))
 
-  def update_button_timers(self, CS, enabled):
-    # increment timer for buttons still pressed
-    for k in self.button_timers:
-      if self.button_timers[k] > 0:
-        self.button_timers[k] += 1
+  def update_button_timers(self, CS, enabled, button_events=None, cruise_state=None):
+    button_timers = self.button_timers
+    t_decel = button_timers[_DECEL_CRUISE]
+    if t_decel > 0:
+      button_timers[_DECEL_CRUISE] = t_decel + 1
+    t_accel = button_timers[_ACCEL_CRUISE]
+    if t_accel > 0:
+      button_timers[_ACCEL_CRUISE] = t_accel + 1
 
-    for b in CS.buttonEvents:
-      if b.type.raw in self.button_timers:
-        # Start/end timer and store current state on change of button pressed
-        self.button_timers[b.type.raw] = 1 if b.pressed else 0
-        self.button_change_states[b.type.raw] = {"standstill": CS.cruiseState.standstill, "enabled": enabled}
+    if button_events is None:
+      button_events = CS.buttonEvents
+    if len(button_events) > 0:
+      if cruise_state is None:
+        cruise_state = CS.cruiseState
+      standstill = cruise_state.standstill
+      for b in button_events:
+        b_raw = b.type.raw
+        if b_raw in button_timers:
+          # Start/end timer and store current state on change of button pressed
+          button_timers[b_raw] = 1 if b.pressed else 0
+          self.button_change_states[b_raw] = {"standstill": standstill, "enabled": enabled}
 
   def initialize_v_cruise(self, CS, initial_speed: int) -> None:
     # initializing is handled by the PCM
-    if self.CP.pcmCruise:
+    if self._pcm_cruise:
       return
 
-    if any(b.type in (ButtonType.accelCruise, ButtonType.resumeCruise) for b in CS.buttonEvents) and self.v_cruise_initialized:
+    if self.v_cruise_initialized and any(b.type in _ENABLE_RESUME_BUTTONS for b in CS.buttonEvents):
       self.v_cruise_kph = self.v_cruise_kph_last
     else:
-      self.v_cruise_kph = int(round(np.clip(max(CS.vEgo * CV.MS_TO_KPH, initial_speed), V_CRUISE_INITIAL, V_CRUISE_MAX)))
+      self.v_cruise_kph = int(round(_clip(max(CS.vEgo * CV.MS_TO_KPH, initial_speed), V_CRUISE_INITIAL, V_CRUISE_MAX)))
 
     self.v_cruise_cluster_kph = self.v_cruise_kph

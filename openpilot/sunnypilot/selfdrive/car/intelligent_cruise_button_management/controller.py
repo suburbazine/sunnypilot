@@ -21,6 +21,9 @@ HYST_GAP = 0.0  # currently disabled; TODO-SP: might need to be brand-specific
 INACTIVE_TIMER = 0.4
 
 
+INACTIVE_TIMER_FRAMES = int(INACTIVE_TIMER / DT_CTRL)
+
+
 SEND_BUTTONS = {
   State.increasing: SendButtonState.increase,
   State.decreasing: SendButtonState.decrease,
@@ -31,6 +34,7 @@ class IntelligentCruiseButtonManagement:
   def __init__(self, CP: structs.CarParams, CP_SP: structs.CarParamsSP):
     self.CP = CP
     self.CP_SP = CP_SP
+    self._pcm_cruise_speed = bool(CP_SP.pcmCruiseSpeed)
 
     self.v_target = 0
     self.v_cruise_cluster = 0
@@ -44,7 +48,8 @@ class IntelligentCruiseButtonManagement:
     self.v_target_ms_last = 0.0
     self.is_metric = False
 
-    self.cruise_button_timers = CRUISE_BUTTON_TIMER
+    self.cruise_button_timers = CRUISE_BUTTON_TIMER.copy()
+    self._cruise_buttons_active = False
 
   @property
   def v_cruise_equal(self) -> bool:
@@ -61,7 +66,8 @@ class IntelligentCruiseButtonManagement:
     self.v_cruise_cluster = round(CS.cruiseState.speedCluster * speed_conv)
 
   def update_state_machine(self) -> custom.IntelligentCruiseButtonManagement.SendButtonState:
-    self.pre_active_timer = max(0, self.pre_active_timer - 1)
+    if self.pre_active_timer > 0:
+      self.pre_active_timer -= 1
 
     # HOLDING, ACCELERATING, DECELERATING, PRE_ACTIVE
     if self.state != State.inactive:
@@ -72,7 +78,7 @@ class IntelligentCruiseButtonManagement:
         # PRE_ACTIVE
         if self.state == State.preActive:
           if self.pre_active_timer <= 0:
-            if self.v_cruise_equal:
+            if self.v_target == self.v_cruise_cluster:
               self.state = State.holding
 
             elif self.v_target > self.v_cruise_cluster:
@@ -83,7 +89,7 @@ class IntelligentCruiseButtonManagement:
 
         # HOLDING
         elif self.state == State.holding:
-          if not self.v_cruise_equal:
+          if self.v_target != self.v_cruise_cluster:
             self.state = State.preActive
 
         # ACCELERATING
@@ -99,23 +105,26 @@ class IntelligentCruiseButtonManagement:
     # INACTIVE
     elif self.state == State.inactive:
       if self.is_ready and not self.is_ready_prev:
-        self.pre_active_timer = int(INACTIVE_TIMER / DT_CTRL)
+        self.pre_active_timer = INACTIVE_TIMER_FRAMES
         self.state = State.preActive
 
-    send_button = SEND_BUTTONS.get(self.state, SendButtonState.none)
-
-    return send_button
+    return SEND_BUTTONS.get(self.state, SendButtonState.none)
 
   def update_readiness(self, CS: car.CarState, CC: car.CarControl) -> None:
-    update_manual_button_timers(CS, self.cruise_button_timers)
+    button_events = CS.buttonEvents
+    if self._cruise_buttons_active or len(button_events) > 0:
+      self._cruise_buttons_active = update_manual_button_timers(CS, self.cruise_button_timers, button_events=button_events)
 
-    ready = CC.enabled and not CC.cruiseControl.override and not CC.cruiseControl.cancel and not CC.cruiseControl.resume
-    button_pressed = any(self.cruise_button_timers[k] > 0 for k in self.cruise_button_timers)
+    if CC.enabled:
+      cc_cruise = CC.cruiseControl
+      ready = not cc_cruise.override and not cc_cruise.cancel and not cc_cruise.resume
+    else:
+      ready = False
 
-    self.is_ready = ready and not button_pressed
+    self.is_ready = ready and not self._cruise_buttons_active
 
   def run(self, CS: car.CarState, CC: car.CarControl, LP_SP: custom.LongitudinalPlanSP, is_metric: bool) -> None:
-    if self.CP_SP.pcmCruiseSpeed:
+    if self._pcm_cruise_speed:
       return
 
     self.is_metric = is_metric

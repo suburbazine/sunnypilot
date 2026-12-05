@@ -31,6 +31,25 @@ from openpilot.sunnypilot.mando_ecs.can_bridge import EcsCanTxReceiver
 REPLAY = "REPLAY" in os.environ
 
 EventName = log.OnroadEvent.EventName
+_SELFDRIVE_INIT_EVENT = EventName.selfdriveInitializing
+_SELFDRIVE_INIT_RAW = getattr(_SELFDRIVE_INIT_EVENT, 'raw', _SELFDRIVE_INIT_EVENT)
+
+CAR_PARAMS_LOG_PERIOD = int(50. / DT_CTRL)
+_MONOTONIC_NS = time.monotonic_ns
+
+try:
+  _RADAR_ERROR_SCHEMA_FAST = (
+    frozenset(structs.RadarData.Error.schema.fields.keys()) == frozenset((
+      'canError', 'radarFault', 'wrongConfig', 'radarUnavailableTemporary',
+    ))
+  )
+except AttributeError:
+  _RADAR_ERROR_SCHEMA_FAST = False
+
+try:
+  _CAR_STATE_SP_SCHEMA_FAST = tuple(custom.CarStateSP.schema.fields.keys()) == ('speedLimit',)
+except AttributeError:
+  _CAR_STATE_SP_SCHEMA_FAST = False
 
 # forward
 carlog.addHandler(ForwardingHandler(cloudlog))
@@ -190,11 +209,36 @@ class Car:
       if (allow_ecs_ram or allow_hda_chime)
       else None
     )
+    self._ecs_drain_into = getattr(self.ecs_tx_rx, "drain_into", None) if self.ecs_tx_rx is not None else None
 
     # card is driven by can recv, expected at 100Hz
     self.rk = Ratekeeper(100, print_delay_threshold=None)
 
-  def state_update(self) -> tuple[car.CarState, custom.CarStateSP, structs.RadarDataT | None]:
+    # Hoist invariants and per-tick caches
+    self._passive = bool(self.CP.passive)
+    self._cc_enabled_prev = False
+    self._cc_sp_reader_prev = None
+    self._cc_sp_dc_prev = None
+    self._prev_onroad_events = None
+    self._has_selfdrive_init = True
+    self._onroad_event_name_f = None
+    self._can_valid = False
+
+    # Reuse fixed-schema carStateSP Event builder (single Float32 scalar field -> zero arena growth)
+    self._cs_sp_use_fast = False
+    if _CAR_STATE_SP_SCHEMA_FAST:
+      cs_sp_send = messaging.new_message('carStateSP')
+      cs_sp_msg = cs_sp_send.carStateSP
+      if hasattr(cs_sp_send, '_set_by_field') and hasattr(cs_sp_msg, '_set_by_field'):
+        ev_fields = cs_sp_send.schema.fields
+        self._cs_sp_send = cs_sp_send
+        self._cs_sp_msg = cs_sp_msg
+        self._ev_log_mono_time_f = ev_fields['logMonoTime']
+        self._ev_valid_f = ev_fields['valid']
+        self._cs_sp_speed_limit_f = cs_sp_msg.schema.fields['speedLimit']
+        self._cs_sp_use_fast = True
+
+  def state_update(self) -> tuple[car.CarState, custom.CarStateSP | structs.CarStateSP, structs.RadarDataT | None]:
     """carState update loop, driven by can"""
 
     can_strs = messaging.drain_sock_raw(self.can_sock, wait_for_one=True)
@@ -202,25 +246,24 @@ class Car:
 
     # Update carState from CAN
     CS, CS_SP = self.CI.update(can_list)
-    CS_SP = convert_to_capnp(CS_SP)
+    if not self._cs_sp_use_fast:
+      CS_SP = convert_to_capnp(CS_SP)
 
     # Update radar tracks from CAN
     RD: structs.RadarDataT | None = self.RI.update(can_list)
 
     self.sm.update(0)
 
-    can_rcv_valid = len(can_strs) > 0
-
     # Check for CAN timeout
-    if not can_rcv_valid:
+    if not can_strs:
       self.can_rcv_cum_timeout_counter += 1
+    elif REPLAY:
+      self.can_log_mono_time = can_list[0][0]
 
-    if can_rcv_valid and REPLAY:
-      self.can_log_mono_time = messaging.log_from_bytes(can_strs[0]).logMonoTime
-
+    cc_enabled = self.sm['carControl'].enabled
     self.v_cruise_helper.update_speed_limit_assist(self.is_metric, self.sm['longitudinalPlanSP'])
-    self.v_cruise_helper.update_v_cruise(CS, self.sm['carControl'].enabled, self.is_metric)
-    if self.sm['carControl'].enabled and not self.CC_prev.enabled:
+    self.v_cruise_helper.update_v_cruise(CS, cc_enabled, self.is_metric)
+    if cc_enabled and not self._cc_enabled_prev:
       # Use CarState w/ buttons from the step selfdrived enables on
       self.v_cruise_helper.initialize_v_cruise(self.CS_prev, self.initial_cruise_speed)
 
@@ -230,49 +273,66 @@ class Car:
 
     return CS, CS_SP, RD
 
-  def state_publish(self, CS: car.CarState, CS_SP: custom.CarStateSP, RD: structs.RadarDataT | None):
+  def state_publish(self, CS: car.CarState, CS_SP: custom.CarStateSP | structs.CarStateSP, RD: structs.RadarDataT | None):
     """carState and carParams publish loop"""
 
+    sm = self.sm
+    pm = self.pm
+    log_car_params = (sm.frame % CAR_PARAMS_LOG_PERIOD) == 0
+    can_valid = CS.canValid
+    self._can_valid = can_valid
+
     # carParams - logged every 50 seconds (> 1 per segment)
-    if self.sm.frame % int(50. / DT_CTRL) == 0:
+    if log_car_params:
       cp_send = messaging.new_message('carParams')
       cp_send.valid = True
       cp_send.carParams = self.CP
-      self.pm.send('carParams', cp_send)
+      pm.send('carParams', cp_send)
 
     # publish new carOutput
     co_send = messaging.new_message('carOutput')
-    co_send.valid = self.sm.all_checks(['carControl'])
+    co_send.valid = sm.alive['carControl'] and sm.freq_ok['carControl'] and sm.valid['carControl']
     co_send.carOutput.actuatorsOutput = self.last_actuators_output
-    self.pm.send('carOutput', co_send)
+    pm.send('carOutput', co_send)
 
     # kick off controlsd step while we actuate the latest carControl packet
+    CS.canErrorCounter = self.can_rcv_cum_timeout_counter
+    CS.cumLagMs = -self.rk.remaining * 1000.
     cs_send = messaging.new_message('carState')
-    cs_send.valid = CS.canValid
+    cs_send.valid = can_valid
     cs_send.carState = CS
-    cs_send.carState.canErrorCounter = self.can_rcv_cum_timeout_counter
-    cs_send.carState.cumLagMs = -self.rk.remaining * 1000.
-    self.pm.send('carState', cs_send)
+    pm.send('carState', cs_send)
 
     if RD is not None:
       tracks_msg = messaging.new_message('radarTracks')
-      tracks_msg.valid = not any(RD.errors.to_dict().values())
+      errs = RD.errors
+      if _RADAR_ERROR_SCHEMA_FAST:
+        tracks_msg.valid = not (errs.canError or errs.radarFault or errs.wrongConfig or errs.radarUnavailableTemporary)
+      else:
+        tracks_msg.valid = not any(errs.to_dict().values())
       tracks_msg.radarTracks = RD
-      self.pm.send('radarTracks', tracks_msg)
+      pm.send('radarTracks', tracks_msg)
 
     # carParamsSP - logged every 50 seconds (> 1 per segment)
-    if self.sm.frame % int(50. / DT_CTRL) == 0:
+    if log_car_params:
       cp_sp_send = messaging.new_message('carParamsSP')
       cp_sp_send.valid = True
       cp_sp_send.carParamsSP = self.CP_SP_capnp
-      self.pm.send('carParamsSP', cp_sp_send)
+      pm.send('carParamsSP', cp_sp_send)
 
-    cs_sp_send = messaging.new_message('carStateSP')
-    cs_sp_send.valid = CS.canValid
-    cs_sp_send.carStateSP = CS_SP
-    self.pm.send('carStateSP', cs_sp_send)
+    if self._cs_sp_use_fast:
+      cs_sp_send = self._cs_sp_send
+      cs_sp_send._set_by_field(self._ev_log_mono_time_f, _MONOTONIC_NS())
+      cs_sp_send._set_by_field(self._ev_valid_f, can_valid)
+      self._cs_sp_msg._set_by_field(self._cs_sp_speed_limit_f, CS_SP.speedLimit)
+      pm.send('carStateSP', cs_sp_send.to_bytes())
+    else:
+      cs_sp_send = messaging.new_message('carStateSP')
+      cs_sp_send.valid = can_valid
+      cs_sp_send.carStateSP = convert_to_capnp(CS_SP) if isinstance(CS_SP, structs.CarStateSP) else CS_SP
+      pm.send('carStateSP', cs_sp_send)
 
-  def controls_update(self, CS: car.CarState, CC: car.CarControl, CC_SP: custom.CarControlSP):
+  def controls_update(self, CS: car.CarState, CC: car.CarControl, CC_SP: custom.CarControlSP, can_valid: bool | None = None):
     """control update loop, driven by carControl"""
 
     if not self.initialized_prev:
@@ -282,25 +342,64 @@ class Car:
       # signal pandad to switch to car safety mode
       self.params.put_bool("ControlsReady", True)
 
-    if self.sm.all_alive(['carControl']):
+    if self.sm.alive['carControl']:
       # send car controls over can
-      now_nanos = self.can_log_mono_time if REPLAY else int(time.monotonic() * 1e9)
-      self.last_actuators_output, can_sends = self.CI.apply(CC, convert_carControlSP(CC_SP), now_nanos)
-      if self.ecs_tx_rx is not None:
-        can_sends.extend(self.ecs_tx_rx.drain(max_frames=8))
-      self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
+      now_nanos = self.can_log_mono_time if REPLAY else _MONOTONIC_NS()
+      if CC_SP is self._cc_sp_reader_prev and self._cc_sp_dc_prev is not None:
+        cc_sp_dc = self._cc_sp_dc_prev
+      else:
+        cc_sp_dc = convert_carControlSP(CC_SP)
+        if type(CC_SP).__name__ == '_DynamicStructReader':
+          self._cc_sp_reader_prev = CC_SP
+          self._cc_sp_dc_prev = cc_sp_dc
+
+      self.last_actuators_output, can_sends = self.CI.apply(CC, cc_sp_dc, now_nanos)
+      if self._ecs_drain_into is not None:
+        self._ecs_drain_into(can_sends, max_frames=8)
+      elif self.ecs_tx_rx is not None:
+        ecs_frames = self.ecs_tx_rx.drain(max_frames=8)
+        if ecs_frames:
+          can_sends.extend(ecs_frames)
+      valid = CS.canValid if can_valid is None else can_valid
+      self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=valid))
 
       self.CC_prev = CC
+      self._cc_enabled_prev = bool(CC.enabled)
 
   def step(self):
     CS, CS_SP, RD = self.state_update()
 
     self.state_publish(CS, CS_SP, RD)
 
-    initialized = (not any(e.name == EventName.selfdriveInitializing for e in self.sm['onroadEvents']) and
-                   self.sm.seen['onroadEvents'])
-    if not self.CP.passive and initialized:
-      self.controls_update(CS, self.sm['carControl'], self.sm['carControlSP'])
+    if self.sm.seen['onroadEvents']:
+      onroad_events = self.sm['onroadEvents']
+      if isinstance(onroad_events, list) or onroad_events is not self._prev_onroad_events:
+        self._prev_onroad_events = onroad_events
+        if len(onroad_events) == 0:
+          self._has_selfdrive_init = False
+        else:
+          has_init = False
+          name_f = self._onroad_event_name_f
+          if name_f is None and hasattr(onroad_events[0], '_get_by_field'):
+            name_f = onroad_events[0].schema.fields['name']
+            self._onroad_event_name_f = name_f
+          if name_f is not None:
+            for e in onroad_events:
+              if e._get_by_field(name_f).raw == _SELFDRIVE_INIT_RAW:
+                has_init = True
+                break
+          else:
+            for e in onroad_events:
+              if e.name == _SELFDRIVE_INIT_EVENT:
+                has_init = True
+                break
+          self._has_selfdrive_init = has_init
+      initialized = not self._has_selfdrive_init
+    else:
+      initialized = False
+
+    if not self._passive and initialized:
+      self.controls_update(CS, self.sm['carControl'], self.sm['carControlSP'], self._can_valid)
 
     self.initialized_prev = initialized
     self.CS_prev = CS
@@ -314,7 +413,7 @@ class Car:
       # sunnypilot
       self.v_cruise_helper.read_custom_set_speed_params()
 
-      time.sleep(0.1)
+      evt.wait(0.5)
 
   def card_thread(self):
     e = threading.Event()

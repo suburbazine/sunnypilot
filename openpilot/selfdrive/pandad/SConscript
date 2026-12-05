@@ -1,4 +1,9 @@
-Import('env', 'arch', 'common', 'messaging')
+Import('env', 'envCython', 'arch', 'common', 'messaging', 'cereal')
+
+can_capnp_env = envCython.Clone()
+can_capnp_obj = can_capnp_env.Object('_can_capnp_c.cc')
+can_capnp_env.Depends(can_capnp_obj, cereal)
+can_capnp_env.Program('_can_capnp_c.so', [can_capnp_obj], LIBS=[cereal, 'capnp', 'kj'] + can_capnp_env["LIBS"])
 
 if arch != "Darwin":
   libs = [common, messaging, 'pthread']
