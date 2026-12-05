@@ -28,9 +28,9 @@ EVENT_NAME = {v: k for k, v in EventName.schema.enumerants.items()}
 
 
 class Events(EventsBase):
-  def __init__(self):
-    super().__init__()
-    self.event_counters = dict.fromkeys(EVENTS.keys(), 0)
+  _event_names = EVENT_NAME
+  _event_msg_type = log.OnroadEvent
+  _alert_type_cache: dict[tuple[int, str], str] = {}
 
   def get_events_mapping(self) -> dict[int, dict[str, Alert | AlertCallbackType]]:
     return EVENTS
@@ -906,6 +906,8 @@ if HARDWARE.get_device_type() == 'mici':
       ET.NO_ENTRY: NoEntryAlert("Reverse"),
     },
   })
+
+Events._events_mapping = EVENTS
 
 
 if __name__ == '__main__':

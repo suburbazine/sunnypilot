@@ -9,7 +9,6 @@ from openpilot.cereal import log, custom
 
 from opendbc.car import structs
 from opendbc.car.hyundai.values import HyundaiFlags
-from openpilot.common.params import Params
 from openpilot.sunnypilot.mads.helpers import MadsSteeringModeOnBrake, read_steering_mode_param, MADS_NO_ACC_MAIN_BUTTON
 from openpilot.sunnypilot.mads.state import StateMachine, GEARS_ALLOW_PAUSED_SILENT
 
@@ -20,8 +19,22 @@ EventNameSP = custom.OnroadEventSP.EventName
 GearShifter = structs.CarState.GearShifter
 SafetyModel = structs.CarParams.SafetyModel
 
-SET_SPEED_BUTTONS = (ButtonType.accelCruise, ButtonType.resumeCruise, ButtonType.decelCruise, ButtonType.setCruise)
-IGNORED_SAFETY_MODES = (SafetyModel.silent, SafetyModel.noOutput)
+SET_SPEED_BUTTONS = frozenset((ButtonType.accelCruise, ButtonType.resumeCruise, ButtonType.decelCruise, ButtonType.setCruise))
+IGNORED_SAFETY_MODES = frozenset((SafetyModel.silent, SafetyModel.noOutput))
+_MADS_ENABLED_REMOVE_EVENTS = frozenset((
+  EventName.preEnableStandstill,
+  EventName.belowEngageSpeed,
+  EventName.speedTooLow,
+  EventName.cruiseDisabled,
+  EventName.manualRestart,
+  EventName.espActive,
+))
+_MADS_FINAL_REMOVE_EVENTS = frozenset((
+  EventName.pcmDisable,
+  EventName.buttonCancel,
+  EventName.pedalPressed,
+  EventName.wrongCruiseMode,
+))
 
 
 class ModularAssistiveDrivingSystem:
@@ -41,7 +54,7 @@ class ModularAssistiveDrivingSystem:
     self.state_machine = StateMachine(self)
     self.events = self.selfdrive.events
     self.events_sp = self.selfdrive.events_sp
-    self.disengage_on_accelerator = Params().get_bool("DisengageOnAccelerator")
+    self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
     if self.CP.brand == "hyundai":
       if self.CP.flags & (HyundaiFlags.HAS_LDA_BUTTON | HyundaiFlags.CANFD):
         self.allow_always = True
@@ -57,13 +70,20 @@ class ModularAssistiveDrivingSystem:
     self.steering_mode_on_brake = read_steering_mode_param(self.CP, self.CP_SP, self.params)
     self.unified_engagement_mode = self.params.get_bool("MadsUnifiedEngagementMode")
 
+    self._passive = bool(self.CP.passive)
+    self._sm_has_recv_frame = hasattr(selfdrive.sm, 'recv_frame')
+    self._panda_states_rf = -1
+    self._panda_lat_disallowed = False
+    self._prev_cs_obj = None
+    self._prev_cruise_available = False
+
   def read_params(self):
     self.main_enabled_toggle = self.params.get_bool("MadsMainCruiseAllowed")
     self.unified_engagement_mode = self.params.get_bool("MadsUnifiedEngagementMode")
 
   def pedal_pressed_non_gas_pressed(self, CS: structs.CarState) -> bool:
     # ignore `pedalPressed` events caused by gas presses
-    if self.events.has(EventName.pedalPressed) and not (CS.gasPressed and not self.selfdrive.CS_prev.gasPressed and self.disengage_on_accelerator):
+    if self.events.has(EventName.pedalPressed) and not (self.disengage_on_accelerator and CS.gasPressed and not self.selfdrive.CS_prev.gasPressed):
       return True
 
     return False
@@ -112,110 +132,147 @@ class ModularAssistiveDrivingSystem:
     # Therefore we allow a mismatch for two samples, then we trigger the disengagement.
     if not self.active or self.selfdrive.enabled:
       self.lateral_mismatch_counter = 0
-    elif any(not ps.controlsAllowedLateral for ps in self.selfdrive.sm['pandaStates']
+      return
+
+    sm = self.selfdrive.sm
+    if self._sm_has_recv_frame:
+      rf = sm.recv_frame['pandaStates']
+      if rf != self._panda_states_rf:
+        self._panda_states_rf = rf
+        self._panda_lat_disallowed = any(
+          not ps.controlsAllowedLateral for ps in sm['pandaStates']
+          if ps.safetyModel not in IGNORED_SAFETY_MODES
+        )
+      if self._panda_lat_disallowed:
+        self.lateral_mismatch_counter += 1
+    elif any(not ps.controlsAllowedLateral for ps in sm['pandaStates']
              if ps.safetyModel not in IGNORED_SAFETY_MODES):
       self.lateral_mismatch_counter += 1
 
-  def update_events(self, CS: structs.CarState):
-    if not self.selfdrive.enabled and self.enabled:
-      if CS.standstill:
-        if self.events.has(EventName.doorOpen):
-          self.replace_event(EventName.doorOpen, EventNameSP.silentDoorOpen)
+  def update_events(self, CS: structs.CarState, button_events=None, cruise_available: bool | None = None):
+    events = self.events
+    events_sp = self.events_sp
+    events_list = events.events
+    sd = self.selfdrive
+    sd_enabled = sd.enabled
+
+    if not sd_enabled and self.enabled:
+      if events_list:
+        has_door = EventName.doorOpen in events_list
+        has_seatbelt = EventName.seatbeltNotLatched in events_list
+        if (has_door or has_seatbelt) and CS.standstill:
+          if has_door:
+            self.replace_event(EventName.doorOpen, EventNameSP.silentDoorOpen)
+            self.transition_paused_state()
+          if has_seatbelt:
+            self.replace_event(EventName.seatbeltNotLatched, EventNameSP.silentSeatbeltNotLatched)
+            self.transition_paused_state()
+        if EventName.wrongGear in events_list and (CS.vEgo < 2.5 or CS.gearShifter == GearShifter.reverse):
+          self.replace_event(EventName.wrongGear, EventNameSP.silentWrongGear)
           self.transition_paused_state()
-        if self.events.has(EventName.seatbeltNotLatched):
-          self.replace_event(EventName.seatbeltNotLatched, EventNameSP.silentSeatbeltNotLatched)
+        if EventName.reverseGear in events_list:
+          self.replace_event(EventName.reverseGear, EventNameSP.silentReverseGear)
           self.transition_paused_state()
-      if self.events.has(EventName.wrongGear) and (CS.vEgo < 2.5 or CS.gearShifter == GearShifter.reverse):
-        self.replace_event(EventName.wrongGear, EventNameSP.silentWrongGear)
-        self.transition_paused_state()
-      if self.events.has(EventName.reverseGear):
-        self.replace_event(EventName.reverseGear, EventNameSP.silentReverseGear)
-        self.transition_paused_state()
-      if self.events.has(EventName.brakeHold):
-        self.replace_event(EventName.brakeHold, EventNameSP.silentBrakeHold)
-        self.transition_paused_state()
-      if self.events.has(EventName.parkBrake):
-        self.replace_event(EventName.parkBrake, EventNameSP.silentParkBrake)
-        self.transition_paused_state()
+        if EventName.brakeHold in events_list:
+          self.replace_event(EventName.brakeHold, EventNameSP.silentBrakeHold)
+          self.transition_paused_state()
+        if EventName.parkBrake in events_list:
+          self.replace_event(EventName.parkBrake, EventNameSP.silentParkBrake)
+          self.transition_paused_state()
 
       if self.steering_mode_on_brake == MadsSteeringModeOnBrake.PAUSE:
-        if CS.brakePressed or CS.regenBraking or self.pedal_pressed_non_gas_pressed(CS):
+        if CS.brakePressed or CS.regenBraking or (events_list and self.pedal_pressed_non_gas_pressed(CS)):
           self.transition_paused_state()
 
-      self.events.remove(EventName.preEnableStandstill)
-      self.events.remove(EventName.belowEngageSpeed)
-      self.events.remove(EventName.speedTooLow)
-      self.events.remove(EventName.cruiseDisabled)
-      self.events.remove(EventName.manualRestart)
-      self.events.remove(EventName.espActive)
+      if events_list:
+        events.remove_from(_MADS_ENABLED_REMOVE_EVENTS)
+        events_list = events.events
 
-    selfdrive_enable_events = self.events.has(EventName.pcmEnable) or self.events.has(EventName.buttonEnable)
-    set_speed_btns_enable = any(be.type in SET_SPEED_BUTTONS for be in CS.buttonEvents)
+    if button_events is None:
+      button_events = CS.buttonEvents
+    has_buttons = len(button_events) > 0
+
+    selfdrive_enable_events = bool(events_list) and (EventName.pcmEnable in events_list or EventName.buttonEnable in events_list)
+    set_speed_btns_enable = False
+    if has_buttons:
+      for be in button_events:
+        if be.type in SET_SPEED_BUTTONS:
+          set_speed_btns_enable = True
+          break
 
     # wrongCarMode alert only or actively block control
-    self.get_wrong_car_mode(selfdrive_enable_events or set_speed_btns_enable)
+    if events_list:
+      self.get_wrong_car_mode(selfdrive_enable_events or set_speed_btns_enable)
+
+    if cruise_available is None:
+      cruise_available = CS.cruiseState.available
 
     if selfdrive_enable_events:
       if self.pedal_pressed_non_gas_pressed(CS):
-        self.events_sp.add(EventNameSP.pedalPressedAlertOnly)
+        events_sp.add(EventNameSP.pedalPressedAlertOnly)
 
       if self.block_unified_engagement_mode():
-        self.events.remove(EventName.pcmEnable)
-        self.events.remove(EventName.buttonEnable)
+        events.remove(EventName.pcmEnable)
+        events.remove(EventName.buttonEnable)
     else:
-      if self.main_enabled_toggle:
-        if CS.cruiseState.available and not self.selfdrive.CS_prev.cruiseState.available:
-          self.events_sp.add(EventNameSP.lkasEnable)
+      if self.main_enabled_toggle and cruise_available:
+        prev_ca = self._prev_cruise_available if sd.CS_prev is self._prev_cs_obj else sd.CS_prev.cruiseState.available
+        if not prev_ca:
+          events_sp.add(EventNameSP.lkasEnable)
 
-    for be in CS.buttonEvents:
-      if be.type == ButtonType.cancel:
-        if not self.selfdrive.enabled and self.selfdrive.enabled_prev:
-          self.events_sp.add(EventNameSP.manualLongitudinalRequired)
-      if be.type == ButtonType.lkas and be.pressed and (CS.cruiseState.available or self.allow_always):
-        if self.enabled:
-          if self.selfdrive.enabled:
-            self.events_sp.add(EventNameSP.manualSteeringRequired)
+    if has_buttons:
+      for be in button_events:
+        be_type = be.type
+        if be_type == ButtonType.cancel:
+          if not sd_enabled and sd.enabled_prev:
+            events_sp.add(EventNameSP.manualLongitudinalRequired)
+        if be_type == ButtonType.lkas and be.pressed and (cruise_available or self.allow_always):
+          if self.enabled:
+            if sd_enabled:
+              events_sp.add(EventNameSP.manualSteeringRequired)
+            else:
+              events_sp.add(EventNameSP.lkasDisable)
           else:
-            self.events_sp.add(EventNameSP.lkasDisable)
-        else:
-          self.events_sp.add(EventNameSP.lkasEnable)
+            events_sp.add(EventNameSP.lkasEnable)
 
-    if not CS.cruiseState.available and not self.no_main_cruise:
-      self.events.remove(EventName.buttonEnable)
-      if self.selfdrive.CS_prev.cruiseState.available:
-        self.events_sp.add(EventNameSP.lkasDisable)
+    if not cruise_available and not self.no_main_cruise:
+      if events_list:
+        events.remove(EventName.buttonEnable)
+      prev_ca = self._prev_cruise_available if sd.CS_prev is self._prev_cs_obj else sd.CS_prev.cruiseState.available
+      if prev_ca:
+        events_sp.add(EventNameSP.lkasDisable)
+
+    self._prev_cs_obj = CS
+    self._prev_cruise_available = cruise_available
 
     if self.steering_mode_on_brake == MadsSteeringModeOnBrake.DISENGAGE:
-      if self.pedal_pressed_non_gas_pressed(CS):
+      if events_list and self.pedal_pressed_non_gas_pressed(CS):
         if self.enabled:
-          self.events_sp.add(EventNameSP.lkasDisable)
+          events_sp.add(EventNameSP.lkasDisable)
         else:
           # block lkasEnable if being sent, then send pedalPressedAlertOnly event
-          if self.events_sp.contains(EventNameSP.lkasEnable):
-            self.events_sp.remove(EventNameSP.lkasEnable)
-            self.events_sp.add(EventNameSP.pedalPressedAlertOnly)
+          if events_sp.contains(EventNameSP.lkasEnable):
+            events_sp.remove(EventNameSP.lkasEnable)
+            events_sp.add(EventNameSP.pedalPressedAlertOnly)
 
-    if self.should_silent_lkas_enable(CS):
-      if self.state_machine.state == State.paused:
-        self.events_sp.add(EventNameSP.silentLkasEnable)
+    if self.state_machine.state == State.paused and self.should_silent_lkas_enable(CS):
+      events_sp.add(EventNameSP.silentLkasEnable)
 
     if self.lateral_mismatch_counter >= 200:
-      self.events_sp.add(EventNameSP.controlsMismatchLateral)
+      events_sp.add(EventNameSP.controlsMismatchLateral)
 
-    self.events.remove(EventName.pcmDisable)
-    self.events.remove(EventName.buttonCancel)
-    self.events.remove(EventName.pedalPressed)
-    self.events.remove(EventName.wrongCruiseMode)
+    if events_list:
+      events.remove_from(_MADS_FINAL_REMOVE_EVENTS)
 
-  def update(self, CS: structs.CarState):
+  def update(self, CS: structs.CarState, button_events=None, cruise_available: bool | None = None):
     if not self.enabled_toggle:
       return
 
     self.data_sample()
 
-    self.update_events(CS)
+    self.update_events(CS, button_events=button_events, cruise_available=cruise_available)
 
-    if not self.CP.passive and self.selfdrive.initialized:
+    if not self._passive and self.selfdrive.initialized:
       self.enabled, self.active = self.state_machine.update()
 
     # Copy of previous SelfdriveD states for MADS events handling

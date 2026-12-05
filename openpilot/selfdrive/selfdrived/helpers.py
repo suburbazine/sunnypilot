@@ -11,6 +11,9 @@ from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
 
 MIN_EXCESSIVE_ACTUATION_COUNT = int(0.25 / DT_CTRL)
 MIN_LATERAL_ENGAGE_BUFFER = int(1 / DT_CTRL)
+_ACCEL_MAX_2 = ACCEL_MAX * 2
+_ACCEL_MIN_2 = ACCEL_MIN * 2
+_ISO_LATERAL_ACCEL_2 = ISO_LATERAL_ACCEL * 2
 
 
 class ExcessiveActuationType(StrEnum):
@@ -19,37 +22,57 @@ class ExcessiveActuationType(StrEnum):
 
 
 class ExcessiveActuationCheck:
+  __slots__ = ('_excessive_counter', '_engaged_counter', '_last_pose', '_last_accel_x', '_last_yaw_rate', '_last_vp_rf', '_last_roll_sin_g')
+
   def __init__(self):
     self._excessive_counter = 0
     self._engaged_counter = 0
+    self._last_pose: Pose | None = None
+    self._last_accel_x = 0.0
+    self._last_yaw_rate = 0.0
+    self._last_vp_rf = -1
+    self._last_roll_sin_g = 0.0
 
-  def update(self, sm: messaging.SubMaster, CS: car.CarState, calibrated_pose: Pose) -> ExcessiveActuationType | None:
+  def update_calibrated(self, car_control, CS: car.CarState, accel_calibrated: float, yaw_rate: float, roll_sin_g: float,
+                        steering_pressed: bool | None = None, v_ego: float | None = None) -> ExcessiveActuationType | None:
     # CS.aEgo can be noisy to bumps in the road, transitioning from standstill, losing traction, etc.
     # longitudinal
-    accel_calibrated = calibrated_pose.acceleration.x
-    excessive_long_actuation = sm['carControl'].longActive and (accel_calibrated > ACCEL_MAX * 2 or accel_calibrated < ACCEL_MIN * 2)
+    excessive_long_actuation = (accel_calibrated > _ACCEL_MAX_2 or accel_calibrated < _ACCEL_MIN_2) and car_control.longActive
 
-    # lateral
-    yaw_rate = calibrated_pose.angular_velocity.yaw
-    roll = sm['vehicleParameters'].roll
-    roll_compensated_lateral_accel = (CS.vEgo * yaw_rate) - (math.sin(roll) * ACCELERATION_DUE_TO_GRAVITY)
-
-    # Prevent false positives after overriding
+    # lateral: prevent false positives after overriding
     excessive_lat_actuation = False
-    self._engaged_counter = self._engaged_counter + 1 if sm['carControl'].latActive and not CS.steeringPressed else 0
-    if self._engaged_counter > MIN_LATERAL_ENGAGE_BUFFER:
-      if abs(roll_compensated_lateral_accel) > ISO_LATERAL_ACCEL * 2:
-        excessive_lat_actuation = True
+    if car_control.latActive and not (CS.steeringPressed if steering_pressed is None else steering_pressed):
+      self._engaged_counter += 1
+      if self._engaged_counter > MIN_LATERAL_ENGAGE_BUFFER:
+        vel = CS.vEgo if v_ego is None else v_ego
+        if abs((vel * yaw_rate) - roll_sin_g) > _ISO_LATERAL_ACCEL_2:
+          excessive_lat_actuation = True
+    else:
+      self._engaged_counter = 0
 
     # deviceMotion acceleration can be noisy due to bad mounting or aliased deviceMotion measurements
-    device_motion_valid = abs(CS.aEgo - accel_calibrated) < 2
-    self._excessive_counter = self._excessive_counter + 1 if device_motion_valid and (excessive_long_actuation or excessive_lat_actuation) else 0
+    if (excessive_long_actuation or excessive_lat_actuation) and abs(CS.aEgo - accel_calibrated) < 2:
+      self._excessive_counter += 1
+      if self._excessive_counter > MIN_EXCESSIVE_ACTUATION_COUNT:
+        return ExcessiveActuationType.LONGITUDINAL if excessive_long_actuation else ExcessiveActuationType.LATERAL
+    else:
+      self._excessive_counter = 0
 
-    excessive_type = None
-    if self._excessive_counter > MIN_EXCESSIVE_ACTUATION_COUNT:
-      if excessive_long_actuation:
-        excessive_type = ExcessiveActuationType.LONGITUDINAL
-      else:
-        excessive_type = ExcessiveActuationType.LATERAL
+    return None
 
-    return excessive_type
+  def update(self, sm: messaging.SubMaster, CS: car.CarState, calibrated_pose: Pose) -> ExcessiveActuationType | None:
+    if calibrated_pose is not self._last_pose:
+      self._last_pose = calibrated_pose
+      self._last_accel_x = float(calibrated_pose.acceleration.x)
+      self._last_yaw_rate = float(calibrated_pose.angular_velocity.yaw)
+
+    if hasattr(sm, 'recv_frame'):
+      rf = sm.recv_frame['vehicleParameters']
+      if rf != self._last_vp_rf:
+        self._last_vp_rf = rf
+        self._last_roll_sin_g = math.sin(sm['vehicleParameters'].roll) * ACCELERATION_DUE_TO_GRAVITY
+      roll_sin_g = self._last_roll_sin_g
+    else:
+      roll_sin_g = math.sin(sm['vehicleParameters'].roll) * ACCELERATION_DUE_TO_GRAVITY
+
+    return self.update_calibrated(sm['carControl'], CS, self._last_accel_x, self._last_yaw_rate, roll_sin_g)

@@ -74,9 +74,9 @@ def speed_limit_pre_active_alert(CP: car.CarParams, CS: car.CarState, sm: messag
 
 
 class EventsSP(EventsBase):
-  def __init__(self):
-    super().__init__()
-    self.event_counters = dict.fromkeys(EVENTS_SP.keys(), 0)
+  _event_names = EVENT_NAME_SP
+  _event_msg_type = custom.OnroadEventSP.Event
+  _alert_type_cache: dict[tuple[int, str], str] = {}
 
   def get_events_mapping(self) -> dict[int, dict[str, Alert | AlertCallbackType]]:
     return EVENTS_SP
@@ -257,3 +257,5 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
       Priority.LOW, VisualAlert.none, AudibleAlert.prompt, 2.),
   },
 }
+
+EventsSP._events_mapping = EVENTS_SP
