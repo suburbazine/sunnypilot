@@ -114,6 +114,12 @@ class UnknownKeyName(Exception):
   pass
 
 
+_UNSET = object()
+_VALID_KEYS: dict[str | bytes, bytes] = {}
+_KEY_TYPES: dict[bytes, ParamKeyType] = {}
+_KEY_DEFAULTS: dict[bytes, bytes | None] = {}
+
+
 class Params:
   def __init__(self, d=""):
     path = ensure_bytes(d)
@@ -129,10 +135,15 @@ class Params:
     params_clear_all(self.p, int(tx_flag))
 
   def check_key(self, key):
-    key = ensure_bytes(key)
-    if b"\0" in key or not params_check_key(self.p, key):
-      raise UnknownKeyName(key)
-    return key
+    cached = _VALID_KEYS.get(key)
+    if cached is not None:
+      return cached
+    key_b = ensure_bytes(key)
+    if b"\0" in key_b or not params_check_key(self.p, key_b):
+      raise UnknownKeyName(key_b)
+    _VALID_KEYS[key] = key_b
+    _VALID_KEYS[key_b] = key_b
+    return key_b
 
   def python2cpp(self, proposed_type, expected_type, value, key):
     cast = PYTHON_2_CPP.get((proposed_type, expected_type))
@@ -150,24 +161,36 @@ class Params:
       return self._cpp2python(t, default, None, key)
 
   def _default(self, key):
-    return _copy_string(params_get_default(self.p, key))
+    val = _KEY_DEFAULTS.get(key, _UNSET)
+    if val is _UNSET:
+      val = _copy_string(params_get_default(self.p, key))
+      _KEY_DEFAULTS[key] = val
+    return val
 
   def get(self, key, block=False, return_default=False):
     k = self.check_key(key)
-    t = self.get_type(k)
-    default = self._default(k) if return_default else None
+    t = _KEY_TYPES.get(k)
+    if t is None:
+      t = ParamKeyType(params_get_key_type(self.p, k))
+      _KEY_TYPES[k] = t
     value = _copy_string(params_get(self.p, k, block))
     if value == b"":
       if block:
         raise KeyboardInterrupt
-      return self._cpp2python(t, default, None, key)
+      if not return_default:
+        return None
+      return self._cpp2python(t, self._default(k), None, key)
+    default = self._default(k) if return_default else None
     return self._cpp2python(t, value, default, key)
 
   def get_bool(self, key, block=False):
     return bool(params_get_bool(self.p, self.check_key(key), block))
 
   def _put_cast(self, key, dat):
-    return ensure_bytes(self.python2cpp(type(dat), self.get_type(key), dat, key))
+    t = _KEY_TYPES.get(key)
+    if t is None:
+      t = self.get_type(key)
+    return ensure_bytes(self.python2cpp(type(dat), t, dat, key))
 
   def put(self, key, dat, block=False):
     """Write a parameter. block=True waits until it is persisted to disk."""
@@ -186,7 +209,12 @@ class Params:
     return _copy_string(params_get_path(self.p, key, len(key))).decode()
 
   def get_type(self, key):
-    return ParamKeyType(params_get_key_type(self.p, self.check_key(key)))
+    k = self.check_key(key)
+    t = _KEY_TYPES.get(k)
+    if t is None:
+      t = ParamKeyType(params_get_key_type(self.p, k))
+      _KEY_TYPES[k] = t
+    return t
 
   def all_keys(self, flag=ParamKeyFlag.ALL):
     if flag == ParamKeyFlag.ALL:

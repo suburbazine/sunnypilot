@@ -15,6 +15,7 @@ from typing import NoReturn
 from openpilot.common.params import Params
 from openpilot.cereal.messaging import SubMaster
 from openpilot.common.hardware.hw import Paths
+from openpilot.common.realtime import set_core_affinity
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.hardware import HARDWARE
 from openpilot.common.utils import atomic_write
@@ -112,21 +113,15 @@ class StatLogSP(StatLog):
 
 
 def main() -> NoReturn:
+  set_core_affinity([0, 1, 2, 3])
   dongle_id = Params().get("DongleId")
   def get_influxdb_line(measurement: str, value: float | dict[str, float],  timestamp: datetime, tags: dict) -> str:
-    res = f"{measurement}"
-    for k, v in tags.items():
-      res += f",{k}={str(v)}"
-    res += " "
-
+    tag_part = "".join(f",{k}={v}" for k, v in tags.items())
     if isinstance(value, float):
-      value = {'value': value}
-
-    for k, v in value.items():
-      res += f"{k}={v},"
-
-    res += f"dongle_id=\"{dongle_id}\" {int(timestamp.timestamp() * 1e9)}\n"
-    return res
+      val_part = f"value={value},"
+    else:
+      val_part = "".join(f"{k}={v}," for k, v in value.items())
+    return f"{measurement}{tag_part} {val_part}dongle_id=\"{dongle_id}\" {int(timestamp.timestamp() * 1e9)}\n"
 
   # open statistics socket
   ctx = zmq.Context.instance()
@@ -168,9 +163,9 @@ def main() -> NoReturn:
         try:
           metric = sock.recv_string(zmq.NOBLOCK)
           try:
-            metric_type = metric.split('|')[1]
-            metric_name = metric.split(':')[0]
-            metric_value = float(metric.split('|')[0].split(':')[1])
+            head, metric_type = metric.split('|', 1)
+            metric_name, val_str = head.split(':', 1)
+            metric_value = float(val_str)
 
             if metric_type == METRIC_TYPE.GAUGE:
               gauges[metric_name] = metric_value
@@ -185,12 +180,12 @@ def main() -> NoReturn:
 
       # flush when started state changes or after FLUSH_TIME_S
       if (time.monotonic() > last_flush_time + STATS_FLUSH_TIME_S) or (sm['deviceState'].started != started_prev):
-        result = ""
+        lines: list[str] = []
         current_time = datetime.now(UTC)
         tags['started'] = sm['deviceState'].started
 
         for key, value in gauges.items():
-          result += get_influxdb_line(f"gauge.{key}", value, current_time, tags)
+          lines.append(get_influxdb_line(f"gauge.{key}", value, current_time, tags))
 
         for key, values in samples.items():
           values.sort()
@@ -203,11 +198,13 @@ def main() -> NoReturn:
             'max': values[-1],
             'mean': sample_sum / sample_count,
           }
-          for percentile in [0.05, 0.5, 0.95]:
+          for percentile in (0.05, 0.5, 0.95):
             value = values[int(round(percentile * (sample_count - 1)))]
             stats[f"p{int(percentile * 100)}"] = value
 
-          result += get_influxdb_line(f"sample.{key}", stats, current_time, tags)
+          lines.append(get_influxdb_line(f"sample.{key}", stats, current_time, tags))
+
+        result = "".join(lines)
 
         # clear intermediate data
         gauges.clear()

@@ -70,7 +70,7 @@ void params_destroy(ParamsHandle *handle) noexcept {
 }
 
 const char *params_last_error() noexcept {
-  return last_error;
+  return last_error[0] != '\0' ? last_error : nullptr;
 }
 
 void params_clear_all(ParamsHandle *handle, unsigned int flag) noexcept {

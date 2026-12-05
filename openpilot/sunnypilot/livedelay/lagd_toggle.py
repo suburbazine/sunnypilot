@@ -15,6 +15,7 @@ class LagdToggle:
     self.CP = CP
     self.params = Params()
     self.lag = 0.0
+    self._last_cached_lag: float | None = None
 
     self.lagd_toggle = self.params.get_bool("LagdToggle")
     self.software_delay = self.params.get("LagdToggleDelay", return_default=True)
@@ -27,12 +28,11 @@ class LagdToggle:
     self.read_params()
 
     if not self.lagd_toggle:
-      steer_actuator_delay = self.CP.steerActuatorDelay
-      delay = self.software_delay
-      self.lag = (steer_actuator_delay + delay)
-      self.params.put("LagdValueCache", self.lag)
-      return
+      new_lag = self.CP.steerActuatorDelay + self.software_delay
+    else:
+      new_lag = lag_msg.lateralDelay.lateralDelay
 
-    lateral_delay = lag_msg.lateralDelay.lateralDelay
-    self.lag = lateral_delay
-    self.params.put("LagdValueCache", self.lag)
+    self.lag = new_lag
+    if self._last_cached_lag != new_lag:
+      self.params.put("LagdValueCache", new_lag)
+      self._last_cached_lag = new_lag

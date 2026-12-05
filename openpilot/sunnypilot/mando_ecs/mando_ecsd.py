@@ -26,6 +26,7 @@ from opendbc.car.structs import car
 from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP
 from openpilot.cereal import custom, messaging
 from openpilot.common.params import Params
+from openpilot.common.realtime import set_core_affinity
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.mando_ecs.can_bridge import (
   ECS_CMD_SOCK_PATH,
@@ -39,6 +40,7 @@ from openpilot.sunnypilot.mando_ecs.protocol import (
   AutoTuneTargetMode,
   CAN_CAL_RX_ACK_ID,
   CAN_CAL_RX_DATA_IDS,
+  CAN_CAL_TX_ALL_IDS,
   CAN_CAL_TX_CMD_ID,
   CAN_DAMPER_STATUS_ID,
   CAN_HANDSHAKE_PING,
@@ -67,6 +69,9 @@ AUTOTUNE_WRITE_MIN_INTERVAL_S = 2.2
 AUTOTUNE_DELTA_DEADBAND_PCT = 3
 PROBE_RETRY_INTERVAL_S = 5.0
 GRAVITY_MPS2 = 9.80665
+_INV_GRAVITY = 1.0 / GRAVITY_MPS2
+_CONTENTION_BUS0_IDS = frozenset(CAN_CAL_TX_ALL_IDS) | {CAN_CAL_RX_ACK_ID}
+_RX_CAPTURE_BUS0_IDS = frozenset(CAN_CAL_RX_DATA_IDS) | {CAN_CAL_RX_ACK_ID}
 
 
 class MandoEcsDaemon:
@@ -173,51 +178,63 @@ class MandoEcsDaemon:
 
   def _drain_can_and_parse(self, rx_capture: dict[int, bytes] | None = None) -> None:
     now_s = time.monotonic()
+    contention = self.contention
+    own_tx = self.own_tx_in_flight
+    paused = self.paused
+    ws = self.wheel_speeds
     for pkt in messaging.drain_sock(self.can_sock):
       for f in pkt.can:
-        src = f.src
+        if f.src != 0:
+          continue
         addr = f.address
-        dat = bytes(f.dat)
 
-        was_contended = self.contention.contended
-        if self.contention.observe_can_frame(src, addr, now_s, own_tx_in_flight=self.own_tx_in_flight):
-          if not was_contended and not self.paused:
-            cloudlog.warning(f"mando_ecsd: External ECS traffic on Bus 0 (0x{addr:03X}) — yielding for {self.contention.quiet_restart_s:.0f}s")
-            self._save_state_params("ModuleMaster contention — yielding")
+        if addr in _CONTENTION_BUS0_IDS:
+          was_contended = contention.contended
+          if contention.observe_can_frame(0, addr, now_s, own_tx_in_flight=own_tx):
+            if not was_contended and not paused:
+              cloudlog.warning(f"mando_ecsd: External ECS traffic on Bus 0 (0x{addr:03X}) — yielding for {contention.quiet_restart_s:.0f}s")
+              self._save_state_params("ModuleMaster contention — yielding")
 
-        if src == 0:
-          if addr == CAN_DAMPER_STATUS_ID:
-            self.last_167_seen_t = now_s
-          elif addr == CAN_CAL_RX_ACK_ID or addr in CAN_CAL_RX_DATA_IDS:
-            if rx_capture is not None:
-              rx_capture[addr] = dat
-          elif addr == 0x220 and len(dat) >= 7:  # ESP12
+        if addr == CAN_DAMPER_STATUS_ID:
+          self.last_167_seen_t = now_s
+        elif addr == 0x220:  # ESP12
+          dat = f.dat
+          if len(dat) >= 7:
             raw_lat = ((dat[1] & 0x07) << 8) | dat[0]
             raw_lon = ((dat[2] & 0xFF) << 3) | ((dat[1] >> 5) & 0x07)
             raw_cyl = ((dat[4] & 0x3F) << 6) | ((dat[3] >> 2) & 0x3F)
             raw_yaw = ((dat[6] & 0x1F) << 8) | dat[5]
-            self.lat_g = ((raw_lat * 0.01) - 10.23) / GRAVITY_MPS2
-            self.long_g = ((raw_lon * 0.01) - 10.23) / GRAVITY_MPS2
+            self.lat_g = ((raw_lat * 0.01) - 10.23) * _INV_GRAVITY
+            self.long_g = ((raw_lon * 0.01) - 10.23) * _INV_GRAVITY
             self.brake_psi = (raw_cyl * 0.1) * 14.5038
             self.yaw_rate_deg_s = (raw_yaw * 0.01) - 40.95
-          elif addr == 0x386 and len(dat) >= 8:  # WHL_SPD11
+        elif addr == 0x386:  # WHL_SPD11
+          dat = f.dat
+          if len(dat) >= 8:
             fl = (((dat[1] & 0x3F) << 8) | dat[0]) * 0.03125
             fr = (((dat[3] & 0x3F) << 8) | dat[2]) * 0.03125
             rl = (((dat[5] & 0x3F) << 8) | dat[4]) * 0.03125
             rr = (((dat[7] & 0x3F) << 8) | dat[6]) * 0.03125
-            self.wheel_speeds = [fl, fr, rl, rr]
+            ws[0] = fl
+            ws[1] = fr
+            ws[2] = rl
+            ws[3] = rr
             avg = 0.25 * (fl + fr + rl + rr)
             self.wheel_ripple_kmh = abs(avg - self.prev_wheel_avg)
             self.prev_wheel_avg = avg
             front_avg = 0.5 * (fl + fr)
             rear_avg = 0.5 * (rl + rr)
             self.rear_slip_pct = ((rear_avg / front_avg) - 1.0) * 100.0 if front_avg > 5.0 else 0.0
-          elif addr == 0x2B0 and len(dat) >= 3:  # SAS11
+        elif addr == 0x2B0:  # SAS11
+          dat = f.dat
+          if len(dat) >= 3:
             raw_ang = dat[0] | (dat[1] << 8)
             if raw_ang >= 0x8000:
               raw_ang -= 0x10000
             self.steer_angle_deg = raw_ang * 0.1
             self.steer_rate_deg_s = dat[2] * 4.0
+        elif rx_capture is not None and addr in _RX_CAPTURE_BUS0_IDS:
+          rx_capture[addr] = bytes(f.dat)
 
   def _send_and_wait_ack(self, frames: list[tuple[int, bytes]], expect_data_frames: int = 0, timeout_s: float = 0.18) -> tuple[bytes | None, dict[int, bytes]]:
     if self.contention.contended:
@@ -413,19 +430,20 @@ class MandoEcsDaemon:
         send_ecs_ui_toast("ECS RESUMED", f"{self.active_mode.label} • {self.active_cal.overall_stiffness_pct}%{suffix}", state=toast_state, duration_s=3.5)
         self._save_state_params("Voice: ECS tuning resumed")
 
-  def _update_imu_and_carstate(self) -> TelemetrySample:
-    self.sm.update(0)
-    if self.sm.updated["accelerometer"]:
-      acc_msg = self.sm["accelerometer"]
+  def _update_imu_and_carstate(self, build_sample: bool = True) -> TelemetrySample | None:
+    sm = self.sm
+    sm.update(0)
+    if sm.updated["accelerometer"]:
+      acc_msg = sm["accelerometer"]
       if acc_msg.which() == "acceleration":
         acc = acc_msg.acceleration.v
         if len(acc) >= 3:
           # High-pass vertical axis around 1g (device-mounted IMU z or norm)
           z = float(acc[2])
           self.gravity_z_lp = 0.96 * self.gravity_z_lp + 0.04 * z
-          self.vert_heave_g = (z - self.gravity_z_lp) / GRAVITY_MPS2
-    if self.sm.updated["gyroscope"]:
-      gyr_msg = self.sm["gyroscope"]
+          self.vert_heave_g = (z - self.gravity_z_lp) * _INV_GRAVITY
+    if sm.updated["gyroscope"]:
+      gyr_msg = sm["gyroscope"]
       gyr_which = gyr_msg.which()
       gyr = None
       if gyr_which == "gyro":
@@ -436,12 +454,19 @@ class MandoEcsDaemon:
         self.roll_rate_deg_s = math.degrees(float(gyr[0]))
         self.pitch_rate_deg_s = math.degrees(float(gyr[1]))
 
-    speed_kmh = float(self.sm["carState"].vEgo * 3.6) if self.sm.seen["carState"] else (sum(self.wheel_speeds) * 0.25)
-    if self.sm.seen["carState"]:
-      cs = self.sm["carState"]
-      gas_val = float(cs.deprecated.gas) if cs.deprecated.gas > 0.0 else (1.0 if cs.gasPressed else 0.0)
+    if not build_sample:
+      return None
+
+    if sm.seen["carState"]:
+      cs = sm["carState"]
+      speed_kmh = float(cs.vEgo * 3.6)
+      dep_gas = float(cs.deprecated.gas)
+      gas_val = dep_gas if dep_gas > 0.0 else (1.0 if cs.gasPressed else 0.0)
       self.pedal_pct = gas_val * 100.0
       self.tcs_active = bool(cs.espActive)
+    else:
+      ws = self.wheel_speeds
+      speed_kmh = 0.25 * (ws[0] + ws[1] + ws[2] + ws[3])
     return TelemetrySample(
       speed_kmh=speed_kmh,
       accel_lat_g=self.lat_g,
@@ -481,6 +506,7 @@ class MandoEcsDaemon:
     self.prev_long_active = long_active
 
   def run(self) -> None:
+    set_core_affinity([0, 1, 2, 3])
     try:
       os.nice(10)
     except Exception:
@@ -494,7 +520,8 @@ class MandoEcsDaemon:
     while True:
       now_s = time.monotonic()
       self._drain_can_and_parse()
-      sample = self._update_imu_and_carstate()
+      step_due = (now_s - self.last_step_t) >= AUTOTUNE_STEP_PERIOD_S
+      sample = self._update_imu_and_carstate(build_sample=step_due)
       self._handle_voice_commands()
 
       # Contention auto-restart check
@@ -531,7 +558,7 @@ class MandoEcsDaemon:
         self._apply_active_mode_or_cal(self.active_cal, self.tune_state.last_action_summary)
 
       # 2 Hz closed-loop telemetry auto-tuner
-      if (now_s - self.last_step_t) >= AUTOTUNE_STEP_PERIOD_S:
+      if step_due and sample is not None:
         self.last_step_t = now_s
         self.sample_window.append(sample)
         if self.active_mode != AutoTuneTargetMode.STOCK:

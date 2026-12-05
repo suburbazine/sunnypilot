@@ -97,6 +97,18 @@ def is_stock_model(started, params, CP: car.CarParams) -> bool:
 def mapd_ready(started: bool, params: Params, CP: car.CarParams) -> bool:
   return bool(os.path.exists(Paths.mapd_root()))
 
+def mando_ecs_enabled(started: bool, params: Params, CP: car.CarParams) -> bool:
+  return started and params.get_bool("MandoEcsEnabled")
+
+def mando_ecs_voice_enabled(started: bool, params: Params, CP: car.CarParams) -> bool:
+  return started and not CP.notCar and params.get_bool("MandoEcsEnabled") and params.get_bool("MandoEcsVoiceEnabled")
+
+_MAPD_CMD = (
+  f"GOMAXPROCS=2 taskset -c 0-3 nice -n 10 {MAPD_PATH} > /dev/null 2>&1"
+  if COMMA_HARDWARE
+  else f"{MAPD_PATH} > /dev/null 2>&1"
+)
+
 def uploader_ready(started: bool, params: Params, CP: car.CarParams) -> bool:
   if not params.get_bool("OnroadUploads"):
     return only_offroad(started, params, CP)
@@ -180,13 +192,13 @@ procs += [
   # Backup
   PythonProcess("backup_manager", "openpilot.sunnypilot.sunnylink.backups.manager", and_(only_offroad, sunnylink_ready_shim)),
 
-  # mapd
-  NativeProcess("mapd", Paths.mapd_root(), ["bash", "-c", f"{MAPD_PATH} > /dev/null 2>&1"], mapd_ready),
+  # mapd (pinned to LITTLE cores 0-3 on comma hardware to prevent Core 4/5/7 RT cache contention)
+  NativeProcess("mapd", Paths.mapd_root(), ["bash", "-c", _MAPD_CMD], mapd_ready),
   PythonProcess("mapd_manager", "openpilot.sunnypilot.mapd.mapd_manager", always_run),
 
   PythonProcess("gps_fuser", "openpilot.sunnypilot.selfdrive.locationd.gps_fuser", only_onroad),
-  PythonProcess("mando_ecsd", "openpilot.sunnypilot.mando_ecs.mando_ecsd", only_onroad),
-  PythonProcess("ecs_voiced", "openpilot.sunnypilot.mando_ecs.ecs_voiced", iscar),
+  PythonProcess("mando_ecsd", "openpilot.sunnypilot.mando_ecs.mando_ecsd", mando_ecs_enabled),
+  PythonProcess("ecs_voiced", "openpilot.sunnypilot.mando_ecs.ecs_voiced", mando_ecs_voice_enabled),
 ]
 
 if os.path.exists("../../sunnypilot/sunnylink/uploader.py"):

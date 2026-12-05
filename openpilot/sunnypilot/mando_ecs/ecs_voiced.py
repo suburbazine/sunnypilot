@@ -34,6 +34,7 @@ if os.path.isdir(VOICE_ENV_DIR) and VOICE_ENV_DIR not in sys.path:
 from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP
 from openpilot.cereal import custom, messaging
 from openpilot.common.params import Params
+from openpilot.common.realtime import set_core_affinity
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.mando_ecs.can_bridge import send_ecs_command, send_ecs_sound_clip, send_ecs_ui_toast
 from openpilot.sunnypilot.mando_ecs.protocol import VOICE_GRAMMAR_WORDS, VoiceBandGate, VoiceCommand, parse_voice_command
@@ -107,6 +108,7 @@ class EcsVoiceDaemon:
     return cmd
 
   def run(self) -> None:
+    set_core_affinity([0, 1, 2, 3])
     try:
       os.nice(15)
     except Exception:
@@ -143,7 +145,8 @@ class EcsVoiceDaemon:
       msgs = messaging.drain_sock(audio_sock, wait_for_one=True)
       now_s = time.monotonic()
       for m in msgs:
-        pcm = bytes(m.rawAudioData.data)
+        raw_data = m.rawAudioData.data
+        pcm = raw_data if type(raw_data) is bytes else bytes(raw_data)
         if not pcm:
           continue
         armed = now_s <= self.armed_until

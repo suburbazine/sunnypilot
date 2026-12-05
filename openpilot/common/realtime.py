@@ -6,7 +6,7 @@ import time
 
 from setproctitle import getproctitle
 
-from openpilot.common.utils import MovingAverage
+from openpilot.common.fast_math import MovingAverage
 from openpilot.common.hardware import PC
 
 
@@ -47,9 +47,16 @@ def config_realtime_process(cores: int | list[int], priority: int) -> None:
 
 
 class Ratekeeper:
+  __slots__ = (
+    "_interval", "_lag_threshold", "_print_delay_threshold",
+    "_frame", "_remaining", "_process_name",
+    "_last_monitor_time", "_next_frame_time", "avg_dt",
+  )
+
   def __init__(self, rate: float, print_delay_threshold: float | None = 0.0) -> None:
     """Rate in Hz for ratekeeping. print_delay_threshold must be nonnegative."""
     self._interval = 1. / rate
+    self._lag_threshold = self._interval * (1. / 0.9)
     self._print_delay_threshold = print_delay_threshold
     self._frame = 0
     self._remaining = 0.0
@@ -70,8 +77,7 @@ class Ratekeeper:
 
   @property
   def lagging(self) -> bool:
-    expected_dt = self._interval * (1 / 0.9)
-    return self.avg_dt.get_average() > expected_dt
+    return self.avg_dt.get_average() > self._lag_threshold
 
   # Maintain loop rate by calling this at the end of each loop
   def keep_time(self) -> bool:
@@ -82,23 +88,25 @@ class Ratekeeper:
 
   # Monitors the cumulative lag, but does not enforce a rate
   def monitor_time(self) -> bool:
-    if self._last_monitor_time < 0:
-      self._next_frame_time = time.monotonic() + self._interval
-      self._last_monitor_time = time.monotonic()
-
+    now = time.monotonic()
     prev = self._last_monitor_time
-    self._last_monitor_time = time.monotonic()
-    self.avg_dt.add_value(self._last_monitor_time - prev)
+    interval = self._interval
+    if prev < 0:
+      self._next_frame_time = now + interval
+      prev = now
+
+    self._last_monitor_time = now
+    self.avg_dt.add_value(now - prev)
 
     lagged = False
-    now = time.monotonic()
     remaining = self._next_frame_time - now
-    if remaining < -self._interval:
+    if remaining < -interval:
       # more than a frame behind (e.g. a stall): resync instead of running catch-up frames back-to-back
-      self._next_frame_time = now + self._interval
+      self._next_frame_time = now + interval
     else:
-      self._next_frame_time += self._interval
-    if self._print_delay_threshold is not None and remaining < -self._print_delay_threshold:
+      self._next_frame_time += interval
+    threshold = self._print_delay_threshold
+    if threshold is not None and remaining < -threshold:
       print(f"{self._process_name} lagging by {-remaining * 1000:.2f} ms")
       lagged = True
     self._frame += 1

@@ -8,8 +8,9 @@ import wave
 
 from openpilot.cereal import log, messaging, custom
 from openpilot.common.basedir import BASEDIR
+from openpilot.common.fast_math import clip, interp
 from openpilot.common.filter_simple import FirstOrderFilter
-from openpilot.common.realtime import Ratekeeper
+from openpilot.common.realtime import Ratekeeper, set_core_affinity
 from openpilot.common.utils import retry
 from openpilot.common.swaglog import cloudlog
 
@@ -91,6 +92,8 @@ class Soundd(QuietMode):
     self.pending_stop = False
 
     self.spl_filter_weighted = FirstOrderFilter(0, 2.5, FILTER_DT, initialized=False)
+    self._zero_buf = np.zeros(SAMPLE_BUFFER, dtype=np.float32)
+    self._zero_buf.flags.writeable = False
 
     self.ecs_sounds: dict[str, np.ndarray] = {}
     self.ecs_clip_queue: deque[str] = deque(maxlen=4)
@@ -147,10 +150,8 @@ class Soundd(QuietMode):
         self.loaded_sounds[sound] = np.frombuffer(wavefile.readframes(length), dtype=np.int16).astype(np.float32) / (2**16/2)
 
   def get_sound_data(self, frames): # get "frames" worth of data from the current alert sound, looping when required
-
-    ret = np.zeros(frames, dtype=np.float32)
-
     if self.should_play_sound(self.current_alert):
+      ret = np.zeros(frames, dtype=np.float32)
       num_loops = sound_list[self.current_alert][1]
       sound_data = self.loaded_sounds[self.current_alert]
       written_frames = 0
@@ -170,14 +171,16 @@ class Soundd(QuietMode):
           self.current_alert = AudibleAlert.none
           self.pending_stop = False
           break
-      return ret * self.current_volume
+      ret *= self.current_volume
+      return ret
 
     if self.current_ecs_clip is None and self.ecs_clip_queue:
-      clip = self.ecs_clip_queue.popleft()
-      if clip in self.ecs_sounds:
-        self.current_ecs_clip = clip
+      clip_name = self.ecs_clip_queue.popleft()
+      if clip_name in self.ecs_sounds:
+        self.current_ecs_clip = clip_name
         self.current_ecs_frame = 0
     if self.current_ecs_clip is not None:
+      ret = np.zeros(frames, dtype=np.float32)
       clip_data = self.ecs_sounds[self.current_ecs_clip]
       avail = clip_data.shape[0] - self.current_ecs_frame
       n = min(avail, frames)
@@ -188,9 +191,13 @@ class Soundd(QuietMode):
         self.current_ecs_clip = None
         self.current_ecs_frame = 0
       # Play Mando ECS voice wake/confirmation feedback at 100% volume for cabin intelligibility
-      return ret * MAX_VOLUME
+      if MAX_VOLUME != 1.0:
+        ret *= MAX_VOLUME
+      return ret
 
-    return ret * self.current_volume
+    if frames == SAMPLE_BUFFER:
+      return self._zero_buf
+    return np.zeros(frames, dtype=np.float32)
 
   def callback(self, data_out: np.ndarray, frames: int, time, status) -> None:
     if status:
@@ -233,7 +240,7 @@ class Soundd(QuietMode):
 
   def calculate_volume(self, weighted_db):
     volume = ((weighted_db - AMBIENT_DB) / DB_SCALE) * (MAX_VOLUME - MIN_VOLUME) + MIN_VOLUME
-    return math.pow(VOLUME_BASE, (np.clip(volume, MIN_VOLUME, MAX_VOLUME) - 1))
+    return math.pow(VOLUME_BASE, (clip(volume, MIN_VOLUME, MAX_VOLUME) - 1))
 
   @retry(attempts=10, delay=3)
   def get_stream(self, sd):
@@ -279,7 +286,7 @@ class Soundd(QuietMode):
           # Ramp up immediate warning sound over 4s
           if self.current_alert == AudibleAlert.warningImmediate:
             elapsed = time.monotonic() - self.ramp_start_time
-            ramp_vol = float(np.interp(elapsed, [0, ALERT_RAMP_TIME], [self.ramp_start_volume, MAX_VOLUME]))
+            ramp_vol = interp(elapsed, (0.0, ALERT_RAMP_TIME), (self.ramp_start_volume, MAX_VOLUME))
             self.current_volume = max(self.current_volume, ramp_vol)
 
           self.cluster_chime.step()
@@ -292,6 +299,7 @@ class Soundd(QuietMode):
 
 
 def main():
+  set_core_affinity([0, 1, 2, 3])
   s = Soundd()
   s.soundd_thread()
 

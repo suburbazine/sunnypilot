@@ -1217,9 +1217,12 @@ class VoiceBandGate:
     self._cached_n = 0
     self._cached_win: np.ndarray | None = None
     self._cached_mask: np.ndarray | None = None
+    self._band_start = 0
+    self._band_stop = 0
+    self._cached_scale = 0.0
 
   def voice_band_rms(self, pcm16: bytes) -> float:
-    samples = np.frombuffer(pcm16, dtype=np.int16).astype(np.float32)
+    samples = np.frombuffer(pcm16, dtype=np.int16)
     n = samples.size
     if n < 16:
       return 0.0
@@ -1227,14 +1230,23 @@ class VoiceBandGate:
       self._cached_n = n
       self._cached_win = np.hanning(n).astype(np.float32)
       freqs = np.fft.rfftfreq(n, d=1.0 / self.sample_rate)
-      self._cached_mask = (freqs >= self.band_low_hz) & (freqs <= self.band_high_hz)
-    assert self._cached_win is not None and self._cached_mask is not None
-    spec = np.fft.rfft(samples * self._cached_win)
-    band = spec[self._cached_mask]
-    if band.size == 0:
+      mask = (freqs >= self.band_low_hz) & (freqs <= self.band_high_hz)
+      self._cached_mask = mask
+      idxs = np.flatnonzero(mask)
+      if idxs.size:
+        self._band_start = int(idxs[0])
+        self._band_stop = int(idxs[-1]) + 1
+      else:
+        self._band_start = 0
+        self._band_stop = 0
+      self._cached_scale = 2.0 / (n * n * 0.375)
+    if self._band_start >= self._band_stop:
       return 0.0
+    assert self._cached_win is not None
+    spec = np.fft.rfft(samples * self._cached_win)
+    band = spec[self._band_start:self._band_stop]
     # Parseval-normalized RMS amplitude in int16 units for the 300..3400 Hz band
-    power = float(np.sum((band.real ** 2) + (band.imag ** 2))) * (2.0 / (n * n * 0.375))
+    power = float(np.vdot(band, band).real) * self._cached_scale
     return math.sqrt(max(0.0, power))
 
   def process(self, pcm16: bytes, now_s: float, force_open: bool = False) -> tuple[list[bytes], bool]:
