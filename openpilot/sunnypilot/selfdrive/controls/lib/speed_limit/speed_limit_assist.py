@@ -44,6 +44,10 @@ V_CRUISE_UNSET = 255.
 CRUISE_BUTTONS_PLUS = (ButtonType.accelCruise, ButtonType.resumeCruise)
 CRUISE_BUTTONS_MINUS = (ButtonType.decelCruise, ButtonType.setCruise)
 CRUISE_BUTTON_CONFIRM_HOLD = 0.5  # secs.
+_PARAMS_UPDATE_FRAMES = int(PARAMS_UPDATE_PERIOD / DT_MDL)
+_DISABLED_GUARD_FRAMES = int(DISABLED_GUARD_PERIOD / DT_MDL)
+_PRE_ACTIVE_GUARD_FRAMES = {k: int(v / DT_MDL) for k, v in PRE_ACTIVE_GUARD_PERIOD.items()}
+_CONTROL_N_T = float(ModelConstants.T_IDXS[CONTROL_N])
 
 
 class SpeedLimitAssist:
@@ -141,7 +145,7 @@ class SpeedLimitAssist:
     return self.a_ego
 
   def update_params(self) -> None:
-    if self.frame % int(PARAMS_UPDATE_PERIOD / DT_MDL) == 0:
+    if self.frame % _PARAMS_UPDATE_FRAMES == 0:
       self.is_metric = self.params.get_bool("IsMetric")
       set_speed_limit_assist_availability(self.CP, self.CP_SP, self.params)
       self.enabled = self.params.get("SpeedLimitMode", return_default=True) == Mode.assist
@@ -208,10 +212,10 @@ class SpeedLimitAssist:
     if self._distance > 0:
       return (self._speed_limit_final_last ** 2 - self.v_ego ** 2) / (2. * self._distance)
 
-    return self.v_offset / float(ModelConstants.T_IDXS[CONTROL_N])
+    return self.v_offset / _CONTROL_N_T
 
   def get_active_state_target_acceleration(self) -> float:
-    return self.v_offset / float(ModelConstants.T_IDXS[CONTROL_N])
+    return self.v_offset / _CONTROL_N_T
 
   def _update_confirmed_state(self):
     if self._has_speed_limit:
@@ -249,7 +253,7 @@ class SpeedLimitAssist:
             self.state = SpeedLimitAssistState.inactive
           elif self.speed_limit_changed and self.apply_confirm_speed_threshold:
             self.state = SpeedLimitAssistState.preActive
-            self.pre_active_timer = int(PRE_ACTIVE_GUARD_PERIOD[self.pcm_op_long] / DT_MDL)
+            self.pre_active_timer = _PRE_ACTIVE_GUARD_FRAMES[self.pcm_op_long]
           elif self._has_speed_limit and self.v_offset < LIMIT_SPEED_OFFSET_TH:
             self.state = SpeedLimitAssistState.adapting
 
@@ -259,7 +263,7 @@ class SpeedLimitAssist:
             self.state = SpeedLimitAssistState.inactive
           elif self.speed_limit_changed and self.apply_confirm_speed_threshold:
             self.state = SpeedLimitAssistState.preActive
-            self.pre_active_timer = int(PRE_ACTIVE_GUARD_PERIOD[self.pcm_op_long] / DT_MDL)
+            self.pre_active_timer = _PRE_ACTIVE_GUARD_FRAMES[self.pcm_op_long]
           elif self.v_offset >= LIMIT_SPEED_OFFSET_TH:
             self.state = SpeedLimitAssistState.active
 
@@ -269,7 +273,7 @@ class SpeedLimitAssist:
             self._update_confirmed_state()
           elif self.speed_limit_changed:
             self.state = SpeedLimitAssistState.preActive
-            self.pre_active_timer = int(PRE_ACTIVE_GUARD_PERIOD[self.pcm_op_long] / DT_MDL)
+            self.pre_active_timer = _PRE_ACTIVE_GUARD_FRAMES[self.pcm_op_long]
 
         # PRE_ACTIVE
         elif self.state == SpeedLimitAssistState.preActive:
@@ -288,14 +292,14 @@ class SpeedLimitAssist:
       if self.long_enabled and self.enabled:
         # start or reset preActive timer if initially enabled or manual set speed change detected
         if not self.long_enabled_prev or self.v_cruise_cluster_changed:
-          self.long_engaged_timer = int(DISABLED_GUARD_PERIOD / DT_MDL)
+          self.long_engaged_timer = _DISABLED_GUARD_FRAMES
 
         elif self.long_engaged_timer <= 0:
           if self.target_set_speed_confirmed:
             self._update_confirmed_state()
           elif self._has_speed_limit:
             self.state = SpeedLimitAssistState.preActive
-            self.pre_active_timer = int(PRE_ACTIVE_GUARD_PERIOD[self.pcm_op_long] / DT_MDL)
+            self.pre_active_timer = _PRE_ACTIVE_GUARD_FRAMES[self.pcm_op_long]
           else:
             self.state = SpeedLimitAssistState.pending
 
@@ -321,7 +325,7 @@ class SpeedLimitAssist:
 
           elif self.speed_limit_changed and self.apply_confirm_speed_threshold:
             self.state = SpeedLimitAssistState.preActive
-            self.pre_active_timer = int(PRE_ACTIVE_GUARD_PERIOD[self.pcm_op_long] / DT_MDL)
+            self.pre_active_timer = _PRE_ACTIVE_GUARD_FRAMES[self.pcm_op_long]
 
         # PRE_ACTIVE
         elif self.state == SpeedLimitAssistState.preActive:
@@ -335,7 +339,7 @@ class SpeedLimitAssist:
         elif self.state == SpeedLimitAssistState.inactive:
           if self.speed_limit_changed:
             self.state = SpeedLimitAssistState.preActive
-            self.pre_active_timer = int(PRE_ACTIVE_GUARD_PERIOD[self.pcm_op_long] / DT_MDL)
+            self.pre_active_timer = _PRE_ACTIVE_GUARD_FRAMES[self.pcm_op_long]
           elif self._update_non_pcm_long_confirmed_state():
             self.state = SpeedLimitAssistState.active
 
@@ -344,14 +348,14 @@ class SpeedLimitAssist:
       if self.long_enabled and self.enabled:
         # start or reset preActive timer if initially enabled or manual set speed change detected
         if not self.long_enabled_prev or self.v_cruise_cluster_changed:
-          self.long_engaged_timer = int(DISABLED_GUARD_PERIOD / DT_MDL)
+          self.long_engaged_timer = _DISABLED_GUARD_FRAMES
 
         elif self.long_engaged_timer <= 0:
           if self._update_non_pcm_long_confirmed_state():
             self.state = SpeedLimitAssistState.active
           elif self._has_speed_limit:
             self.state = SpeedLimitAssistState.preActive
-            self.pre_active_timer = int(PRE_ACTIVE_GUARD_PERIOD[self.pcm_op_long] / DT_MDL)
+            self.pre_active_timer = _PRE_ACTIVE_GUARD_FRAMES[self.pcm_op_long]
           else:
             self.state = SpeedLimitAssistState.inactive
 

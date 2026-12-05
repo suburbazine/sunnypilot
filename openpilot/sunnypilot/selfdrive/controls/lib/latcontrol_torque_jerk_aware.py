@@ -27,19 +27,23 @@ class LatControlTorqueJerkAware(LatControlTorqueExtBase):
     if not self._jerk_aware_enabled:
       return
 
-    torque_from_setpoint = self.torque_from_lateral_accel_in_torque_space(
-      LatControlInputs(self._setpoint, roll_compensation, CS.vEgo, CS.aEgo), self.torque_params, gravity_adjusted=False
+    v_ego = CS.vEgo
+    a_ego = CS.aEgo
+    torque_fn = self.torque_from_lateral_accel_in_torque_space
+    torque_params = self.torque_params
+    torque_from_setpoint = torque_fn(
+      LatControlInputs(self._setpoint, roll_compensation, v_ego, a_ego), torque_params, gravity_adjusted=False
     )
-    torque_from_measurement = self.torque_from_lateral_accel_in_torque_space(
-      LatControlInputs(self._measurement, roll_compensation, CS.vEgo, CS.aEgo), self.torque_params, gravity_adjusted=False
+    torque_from_measurement = torque_fn(
+      LatControlInputs(self._measurement, roll_compensation, v_ego, a_ego), torque_params, gravity_adjusted=False
     )
 
     self._pid_log.error = float(torque_from_setpoint - torque_from_measurement)  # ty: ignore[invalid-assignment]
-    self._ff = self.torque_from_lateral_accel_in_torque_space(
-      LatControlInputs(gravity_adjusted_lateral_accel, roll_compensation, CS.vEgo, CS.aEgo), self.torque_params, gravity_adjusted=True
+    self._ff = torque_fn(
+      LatControlInputs(gravity_adjusted_lateral_accel, roll_compensation, v_ego, a_ego), torque_params, gravity_adjusted=True
     )
 
     friction_input = self.update_friction_input(self._desired_lateral_accel, self._actual_lateral_accel)
-    self._ff += get_friction_in_torque_space(friction_input, self._lateral_accel_deadzone, FRICTION_THRESHOLD, self.torque_params)
+    self._ff += get_friction_in_torque_space(friction_input, self._lateral_accel_deadzone, FRICTION_THRESHOLD, torque_params)
 
     self.update_output_torque(CS)

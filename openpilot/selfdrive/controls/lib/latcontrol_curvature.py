@@ -1,5 +1,4 @@
 import math
-import numpy as np
 from collections import deque
 
 from openpilot.cereal import log
@@ -30,17 +29,33 @@ class LatControlCurvature(LatControl):
     if self.pid is not None:
       self.pid.reset()
 
-  def update(self, active, CS, VM, params, steer_limited_by_safety, desired_curvature, calibrated_pose, curvature_limited, lat_delay):
-    curvature_log = log.ControlsState.LateralCurvatureState.new_message()
-    actual_curvature = -VM.calc_curvature(math.radians(CS.steeringAngleDeg - params.angleOffsetDeg), CS.vEgo, params.roll)
+  def update(self, active, CS, VM, params, steer_limited_by_safety, desired_curvature, calibrated_pose, curvature_limited, lat_delay,
+             measured_curvature=None, pid_log=None):
+    curvature_log = log.ControlsState.LateralCurvatureState.new_message() if pid_log is None else pid_log
+    v_ego = CS.vEgo
+    if measured_curvature is None:
+      actual_curvature = -VM.calc_curvature(math.radians(CS.steeringAngleDeg - params.angleOffsetDeg), v_ego, params.roll)
+    else:
+      actual_curvature = measured_curvature
     error = desired_curvature - actual_curvature
-    self.desired_curvature_buffer.append(desired_curvature)
-    delay_frames = int(np.clip(lat_delay / self.dt + 1, 1, self.desired_curvature_buffer_len))
-    expected_curvature = self.desired_curvature_buffer[-delay_frames]
+    buf = self.desired_curvature_buffer
+    buf.append(desired_curvature)
+    buf_len = self.desired_curvature_buffer_len
+    raw_delay = lat_delay / self.dt + 1.0
+    if raw_delay < 1.0:
+      delay_frames = 1
+    elif raw_delay > buf_len:
+      delay_frames = buf_len
+    else:
+      delay_frames = int(raw_delay)
+    expected_curvature = buf[-delay_frames]
 
     if not active:
       output_curvature = 0.0
       curvature_log.active = False
+      curvature_log.p = 0.0
+      curvature_log.i = 0.0
+      curvature_log.f = 0.0
       if self.pid is not None:
         self.pid.reset()
     elif self.pid is None or CS.steeringPressed:
@@ -48,9 +63,12 @@ class LatControlCurvature(LatControl):
       if self.pid is not None:
         self.pid.reset()
       output_curvature = self.kf * desired_curvature
+      curvature_log.p = 0.0
+      curvature_log.i = 0.0
+      curvature_log.f = 0.0
       curvature_log.active = True
     else:
-      output_curvature = self.pid.update(error, speed=CS.vEgo, feedforward=self.kf * desired_curvature)
+      output_curvature = self.pid.update(error, speed=v_ego, feedforward=self.kf * desired_curvature)
       curvature_log.p = float(self.pid.p)
       curvature_log.i = float(self.pid.i)
       curvature_log.f = float(self.pid.f)
@@ -60,6 +78,6 @@ class LatControlCurvature(LatControl):
     curvature_log.actualCurvature = float(actual_curvature)
     curvature_log.desiredCurvature = float(desired_curvature)
     curvature_log.output = float(output_curvature)
-    curvature_log.saturated = bool(self._check_saturation(abs(expected_curvature - actual_curvature) * CS.vEgo ** 2 > LAT_ACCEL_SATURATION_THRESHOLD, CS,
+    curvature_log.saturated = bool(self._check_saturation(abs(expected_curvature - actual_curvature) * (v_ego * v_ego) > LAT_ACCEL_SATURATION_THRESHOLD, CS,
                                                           False, curvature_limited))
     return 0.0, float(output_curvature), curvature_log

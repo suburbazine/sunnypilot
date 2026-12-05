@@ -4,8 +4,6 @@ Copyright (c) 2021-, rav4kumar, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
-import numpy as np
-
 from openpilot.common.constants import CV
 from openpilot.common.realtime import DT_MDL
 from openpilot.common.params import Params
@@ -54,8 +52,16 @@ class RoadEdgeLaneChangeController:
       self.reset()
       return
 
-    left_edge_prob = np.clip(1.0 - road_edge_stds[0], 0.0, 1.0)
-    right_edge_prob = np.clip(1.0 - road_edge_stds[1], 0.0, 1.0)
+    left_edge_prob = 1.0 - road_edge_stds[0]
+    if left_edge_prob < 0.0:
+      left_edge_prob = 0.0
+    elif left_edge_prob > 1.0:
+      left_edge_prob = 1.0
+    right_edge_prob = 1.0 - road_edge_stds[1]
+    if right_edge_prob < 0.0:
+      right_edge_prob = 0.0
+    elif right_edge_prob > 1.0:
+      right_edge_prob = 1.0
     left_lane_prob = lane_line_probs[0]
     right_lane_prob = lane_line_probs[3]
 

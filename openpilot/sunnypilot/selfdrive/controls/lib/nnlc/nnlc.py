@@ -6,21 +6,20 @@ See the LICENSE.md file in the root directory for more details.
 """
 from collections import deque
 import math
-import numpy as np
 
 from opendbc.car.lateral import FRICTION_THRESHOLD, get_friction
 from opendbc.sunnypilot.car.interfaces import LatControlInputs
 from opendbc.sunnypilot.car.lateral_ext import get_friction as get_friction_in_torque_space
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.params import Params
-from openpilot.selfdrive.modeld.constants import ModelConstants
-from openpilot.sunnypilot.selfdrive.controls.lib.latcontrol_torque_ext_base import sign
+from openpilot.selfdrive.controls.lib.drive_helpers import _fast_interp
+from openpilot.sunnypilot.selfdrive.controls.lib.latcontrol_torque_ext_base import _T_IDXS, sign
 from openpilot.sunnypilot.selfdrive.controls.lib.latcontrol_torque_jerk_aware import LatControlTorqueJerkAware
 from openpilot.sunnypilot.selfdrive.controls.lib.nnlc.helpers import MOCK_MODEL_PATH
 from openpilot.sunnypilot.selfdrive.controls.lib.nnlc.model import NNTorqueModel
 
-LOW_SPEED_X = [0, 10, 20, 30]
-LOW_SPEED_Y = [12, 3, 1, 0]
+LOW_SPEED_X = (0.0, 10.0, 20.0, 30.0)
+LOW_SPEED_Y = (12.0, 3.0, 1.0, 0.0)
 
 
 # At a given roll, if pitch magnitude increases, the
@@ -50,6 +49,7 @@ class NeuralNetworkLateralControl(LatControlTorqueJerkAware):
 
     # setup future time offsets
     self.future_times = [0.3, 0.6, 1.0, 1.5] # seconds in the future
+    self._last_nn_jerk_time = self.desired_lat_jerk_time
     self.nn_future_times = [i + self.desired_lat_jerk_time for i in self.future_times]
 
     # setup past time offsets
@@ -74,26 +74,35 @@ class NeuralNetworkLateralControl(LatControlTorqueJerkAware):
 
   def update_lateral_lag(self, lag):
     super().update_lateral_lag(lag)
-    self.nn_future_times = [t + self.desired_lat_jerk_time for t in self.future_times]
+    if self.desired_lat_jerk_time != self._last_nn_jerk_time:
+      self._last_nn_jerk_time = self.desired_lat_jerk_time
+      self.nn_future_times = [t + self.desired_lat_jerk_time for t in self.future_times]
 
   def update_feedforward_torque_space(self, CS):
-    torque_from_setpoint = self.torque_from_lateral_accel_in_torque_space(LatControlInputs(self._setpoint, self._roll_compensation, CS.vEgo, CS.aEgo),
-                                                                          self.torque_params, gravity_adjusted=False)
-    torque_from_measurement = self.torque_from_lateral_accel_in_torque_space(LatControlInputs(self._measurement, self._roll_compensation, CS.vEgo, CS.aEgo),
-                                                                             self.torque_params, gravity_adjusted=False)
+    v_ego = CS.vEgo
+    a_ego = CS.aEgo
+    torque_fn = self.torque_from_lateral_accel_in_torque_space
+    torque_params = self.torque_params
+    torque_from_setpoint = torque_fn(LatControlInputs(self._setpoint, self._roll_compensation, v_ego, a_ego),
+                                     torque_params, gravity_adjusted=False)
+    torque_from_measurement = torque_fn(LatControlInputs(self._measurement, self._roll_compensation, v_ego, a_ego),
+                                        torque_params, gravity_adjusted=False)
     self._pid_log.error = float(torque_from_setpoint - torque_from_measurement)  # ty: ignore[invalid-assignment]
-    self._ff = self.torque_from_lateral_accel_in_torque_space(LatControlInputs(self._gravity_adjusted_lateral_accel, self._roll_compensation,
-                                                                               CS.vEgo, CS.aEgo), self.torque_params, gravity_adjusted=True)
+    self._ff = torque_fn(LatControlInputs(self._gravity_adjusted_lateral_accel, self._roll_compensation,
+                                          v_ego, a_ego), torque_params, gravity_adjusted=True)
     self._ff += get_friction_in_torque_space(self._desired_lateral_accel - self._actual_lateral_accel, self._lateral_accel_deadzone,
-                                             FRICTION_THRESHOLD, self.torque_params)
+                                             FRICTION_THRESHOLD, torque_params)
 
   def update_neural_network_feedforward(self, CS, params, calibrated_pose) -> None:
     if not self._nnlc_enabled:
       return
 
+    v_ego = CS.vEgo
+    a_ego = CS.aEgo
     self.update_feedforward_torque_space(CS)
 
-    low_speed_factor = float(np.interp(CS.vEgo, LOW_SPEED_X, LOW_SPEED_Y)) ** 2
+    lsf = _fast_interp(v_ego, LOW_SPEED_X, LOW_SPEED_Y)
+    low_speed_factor = lsf * lsf
     self._setpoint = self._desired_lateral_accel + low_speed_factor * self._desired_curvature
     self._measurement = self._actual_lateral_accel + low_speed_factor * self._actual_curvature
 
@@ -108,22 +117,37 @@ class NeuralNetworkLateralControl(LatControlTorqueJerkAware):
 
     # prepare past and future values
     # adjust future times to account for longitudinal acceleration
-    adjusted_future_times = [t + 0.5 * CS.aEgo * (t / max(CS.vEgo, 1.0)) for t in self.nn_future_times]
-    past_rolls = [self.roll_deque[min(len(self.roll_deque) - 1, i)] for i in self.history_frame_offsets]
-    future_rolls = [roll_pitch_adjust(np.interp(t, ModelConstants.T_IDXS, self.model_v2.orientation.x) + roll,
-                                      np.interp(t, ModelConstants.T_IDXS, self.model_v2.orientation.y) + self.pitch_last) for t in
-                    adjusted_future_times]
-    past_lateral_accels_desired = [self.lateral_accel_desired_deque[min(len(self.lateral_accel_desired_deque) - 1, i)]
-                                   for i in self.history_frame_offsets]
-    future_planned_lateral_accels = [np.interp(t, ModelConstants.T_IDXS, self.model_v2.acceleration.y) for t in
-                                     adjusted_future_times]
+    inv_v = 0.5 * a_ego / (v_ego if v_ego > 1.0 else 1.0)
+    adjusted_future_times = [t + inv_v * t for t in self.nn_future_times]
+
+    roll_deque = self.roll_deque
+    lat_deque = self.lateral_accel_desired_deque
+    roll_max_idx = len(roll_deque) - 1
+    lat_max_idx = len(lat_deque) - 1
+    past_rolls = [roll_deque[roll_max_idx if i > roll_max_idx else i] for i in self.history_frame_offsets]
+    past_lateral_accels_desired = [lat_deque[lat_max_idx if i > lat_max_idx else i] for i in self.history_frame_offsets]
+
+    accel_y = self._get_model_accel_y()
+    orient_x = self._cached_orient_x
+    if orient_x is None:
+      orient_x = tuple(self.model_v2.orientation.x)
+      orient_y = tuple(self.model_v2.orientation.y)
+      self._cached_orient_x = orient_x
+      self._cached_orient_y = orient_y
+    else:
+      orient_y = self._cached_orient_y
+
+    pitch_last = self.pitch_last
+    future_rolls = [roll_pitch_adjust(_fast_interp(t, _T_IDXS, orient_x) + roll,
+                                      _fast_interp(t, _T_IDXS, orient_y) + pitch_last) for t in adjusted_future_times]
+    future_planned_lateral_accels = [_fast_interp(t, _T_IDXS, accel_y) for t in adjusted_future_times]
 
     # compute NNFF error response
-    nnff_setpoint_input = [CS.vEgo, self._setpoint, self.lateral_jerk_setpoint, roll] \
+    nnff_setpoint_input = [v_ego, self._setpoint, self.lateral_jerk_setpoint, roll] \
                           + [self._setpoint] * self.past_future_len \
                           + past_rolls + future_rolls
     # past lateral accel error shouldn't count, so use past desired like the setpoint input
-    nnff_measurement_input = [CS.vEgo, self._measurement, self.lateral_jerk_measurement, roll] \
+    nnff_measurement_input = [v_ego, self._measurement, self.lateral_jerk_measurement, roll] \
                              + [self._measurement] * self.past_future_len \
                              + past_rolls + future_rolls
     torque_from_setpoint = self.model.evaluate(nnff_setpoint_input)
@@ -138,17 +162,23 @@ class NeuralNetworkLateralControl(LatControlTorqueJerkAware):
     # error as the input to the NNLC model. This is not ideal, and potentially degrades the NNLC
     # accuracy for cars that don't have this issue, but it's necessary until a better NNLC model
     # structure is used that doesn't create this issue when high-magnitude data is missing.
-    error_blend_factor = float(np.interp(abs(self._desired_lateral_accel), [1.0, 2.0], [0.0, 1.0]))
+    abs_desired_lat = abs(self._desired_lateral_accel)
+    if abs_desired_lat <= 1.0:
+      error_blend_factor = 0.0
+    elif abs_desired_lat >= 2.0:
+      error_blend_factor = 1.0
+    else:
+      error_blend_factor = abs_desired_lat - 1.0
     if error_blend_factor > 0.0:  # blend in stronger error response when in high lat accel
       # NNFF inputs 5+ are optional, and if left out are replaced with 0.0 inside the NNFF class
-      nnff_error_input = [CS.vEgo, self._setpoint - self._measurement, self.lateral_jerk_setpoint - self.lateral_jerk_measurement, 0.0]
+      nnff_error_input = [v_ego, self._setpoint - self._measurement, self.lateral_jerk_setpoint - self.lateral_jerk_measurement, 0.0]
       torque_from_error = self.model.evaluate(nnff_error_input)
       if sign(self._pid_log.error) == sign(torque_from_error) and abs(self._pid_log.error) < abs(torque_from_error):
         self._pid_log.error = self._pid_log.error * (1.0 - error_blend_factor) + torque_from_error * error_blend_factor  # ty: ignore[invalid-assignment]
 
     # compute feedforward (same as nn setpoint output)
     friction_input = self.update_friction_input(self._setpoint, self._measurement)
-    nn_input = [CS.vEgo, self._desired_lateral_accel, friction_input, roll] \
+    nn_input = [v_ego, self._desired_lateral_accel, friction_input, roll] \
                + past_lateral_accels_desired + future_planned_lateral_accels \
                + past_rolls + future_rolls
     self._ff = self.model.evaluate(nn_input)

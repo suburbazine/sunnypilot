@@ -11,7 +11,7 @@ from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc, LongitudinalPlanSource
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import T_IDXS as T_IDXS_MPC
-from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N, get_accel_from_plan, should_stop
+from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N, _fast_interp, get_accel_from_plan, should_stop
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
 from openpilot.common.swaglog import cloudlog
 
@@ -19,21 +19,33 @@ from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import Lon
 
 J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
 J_CRUISE_BP = [0., 10.0, 25., 40.]
-A_CRUISE_MIN = -0.5
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
+A_CRUISE_MIN = -0.5
 
 
 def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, dt):
-  target_accel = np.clip(v_cruise - v_ego, A_CRUISE_MIN, ACCEL_MAX)
-  j_cruise = np.interp(v_ego, J_CRUISE_BP, J_CRUISE_VALS)
-  target_accel = float(np.clip(target_accel, a_cruise_prev - j_cruise * dt, a_cruise_prev + j_cruise * dt))
+  target_accel = v_cruise - v_ego
+  if target_accel < A_CRUISE_MIN:
+    target_accel = A_CRUISE_MIN
+  elif target_accel > ACCEL_MAX:
+    target_accel = ACCEL_MAX
+  j_cruise = _fast_interp(v_ego, J_CRUISE_BP, J_CRUISE_VALS)
+  j_dt = j_cruise * dt
+  lo = a_cruise_prev - j_dt
+  hi = a_cruise_prev + j_dt
+  if target_accel < lo:
+    target_accel = lo
+  elif target_accel > hi:
+    target_accel = hi
 
-  return target_accel
+  return float(target_accel)
 
 
 class LongitudinalPlanner(LongitudinalPlannerSP):
   def __init__(self, CP, CP_SP, init_v=0.0, init_a=0.0, dt=DT_MDL):
     self.CP = CP
+    self._openpilot_long = bool(CP.openpilotLongitudinalControl)
+    self._action_t = CP.longitudinalActuatorDelay + DT_MDL
     self.mpc = LongitudinalMpc(dt=dt)
     LongitudinalPlannerSP.__init__(self, self.CP, CP_SP, self.mpc)
     self.fcw = False
@@ -52,72 +64,91 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
   def update(self, sm):
     LongitudinalPlannerSP.update(self, sm)
 
-    v_ego = sm['carState'].vEgo
-    v_cruise_kph = min(sm['carState'].vCruise, V_CRUISE_MAX)
-    v_cruise = v_cruise_kph * CV.KPH_TO_MS
-    if sm['controlsState'].forceDecel:
-      v_cruise = 0.0
+    CS = sm['carState']
+    controls_state = sm['controlsState']
+    ss = sm['selfdriveState']
+    v_ego = CS.vEgo
+    v_cruise_raw = CS.vCruise
+    v_cruise_kph = v_cruise_raw if v_cruise_raw < V_CRUISE_MAX else V_CRUISE_MAX
+    v_cruise = 0.0 if controls_state.forceDecel else (v_cruise_kph * CV.KPH_TO_MS)
 
-    long_control_off = sm['controlsState'].longControlState == LongCtrlState.off
+    long_control_off = controls_state.longControlState == LongCtrlState.off
 
     # Reset current state when not engaged, or user is controlling the speed
-    reset_state = long_control_off if self.CP.openpilotLongitudinalControl else not sm['selfdriveState'].enabled
+    reset_state = long_control_off if self._openpilot_long else not ss.enabled
     # PCM cruise speed may be updated a few cycles later, check if initialized
-    v_cruise_initialized = sm['carState'].vCruise != V_CRUISE_UNSET
-    reset_state = reset_state or not v_cruise_initialized
+    reset_state = reset_state or (v_cruise_raw == V_CRUISE_UNSET)
 
     if reset_state:
       self.v_desired_filter.x = v_ego
-      self.output_a_target = np.clip(sm['carState'].aEgo, ACCEL_MIN, ACCEL_MAX)
-      self.a_cruise = self.output_a_target
+      a_ego = CS.aEgo
+      if a_ego < ACCEL_MIN:
+        a_ego = ACCEL_MIN
+      elif a_ego > ACCEL_MAX:
+        a_ego = ACCEL_MAX
+      self.output_a_target = a_ego
+      self.a_cruise = a_ego
 
     # Prevent divergence, smooth in current v_ego
-    self.v_desired_filter.x = max(0.0, self.v_desired_filter.update(v_ego))
+    v_filt = self.v_desired_filter.update(v_ego)
+    self.v_desired_filter.x = v_filt if v_filt > 0.0 else 0.0
 
     # No change cost when user is controlling the speed, or when standstill
-    prev_accel_constraint = not (reset_state or sm['carState'].standstill)
+    standstill = CS.standstill
+    prev_accel_constraint = not (reset_state or standstill)
 
     # Get new v_cruise and a_target from Smart Cruise Control and Speed Limit Assist
     v_cruise, self.output_a_target = LongitudinalPlannerSP.update_targets(self, sm, self.v_desired_filter.x, self.output_a_target, v_cruise)
 
-    self.mpc.set_weights(prev_accel_constraint, personality=sm['selfdriveState'].personality)
-    if self.CP.openpilotLongitudinalControl:
+    personality = ss.personality
+    self.mpc.set_weights(prev_accel_constraint, personality=personality)
+    if self._openpilot_long:
       self.mpc.set_cur_state(self.v_desired_filter.x, self.output_a_target)
     else:
-      self.mpc.set_cur_state(v_ego, sm['carState'].aEgo)
-    self.mpc.update(sm['radarState'], personality=sm['selfdriveState'].personality)
+      self.mpc.set_cur_state(v_ego, CS.aEgo)
+    self.mpc.update(sm['radarState'], personality=personality)
 
     self.v_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, self.mpc.v_solution)
     self.a_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, self.mpc.a_solution)
     self.j_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC[:-1], self.mpc.j_solution)
 
     # TODO counter is only needed because radar is glitchy, remove once radar is gone
-    self.fcw = self.mpc.crash_cnt > 2 and not sm['carState'].standstill
+    self.fcw = self.mpc.crash_cnt > 2 and not standstill
     if self.fcw:
       cloudlog.info("FCW triggered")
 
     # Save starting point for next iteration
     a_prev = self.output_a_target
 
-    action_t =  self.CP.longitudinalActuatorDelay + DT_MDL
     output_a_target_mpc = get_accel_from_plan(self.v_desired_trajectory, self.a_desired_trajectory, CONTROL_N_T_IDX,
-                                              action_t=action_t)
+                                              action_t=self._action_t)
     output_should_stop_mpc = should_stop(v_ego, output_a_target_mpc)
-    output_a_target_e2e = sm['modelV2'].action.desiredAcceleration
-    output_should_stop_e2e = sm['modelV2'].action.shouldStop
+    model_action = sm['modelV2'].action
+    output_a_target_e2e = model_action.desiredAcceleration
+    output_should_stop_e2e = model_action.shouldStop
 
     self.a_cruise = get_cruise_accel(v_cruise, v_ego, self.a_cruise, self.dt)
     cruise_should_stop = should_stop(v_ego, self.a_cruise)
 
     output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, output_a_target_mpc, self.a_cruise)
 
-    candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
-                  (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop),
-                  (output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e)]
+    # Select minimum acceleration candidate (matches min() tie-breaking order: mpc -> cruise -> e2e)
+    output_a_target = output_a_target_mpc
+    best_source = self.mpc.source
+    if self.a_cruise < output_a_target:
+      output_a_target = self.a_cruise
+      best_source = LongitudinalPlanSource.cruise
+    if output_a_target_e2e < output_a_target:
+      output_a_target = output_a_target_e2e
+      best_source = LongitudinalPlanSource.e2e
 
-    output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
-    self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
-    self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)
+    self.mpc.source = best_source
+    self.output_should_stop = output_should_stop_mpc or cruise_should_stop or output_should_stop_e2e
+    if output_a_target < ACCEL_MIN:
+      output_a_target = ACCEL_MIN
+    elif output_a_target > ACCEL_MAX:
+      output_a_target = ACCEL_MAX
+    self.output_a_target = output_a_target
 
     self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.output_a_target + a_prev) / 2.0
 

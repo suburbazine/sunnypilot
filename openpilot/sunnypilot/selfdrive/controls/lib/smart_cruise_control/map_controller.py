@@ -58,10 +58,15 @@ def calculate_distance(t, target_jerk, a_ego, v_ego):
 # points should be in radians
 # output is meters
 def distance_to_point(ax, ay, bx, by):
-  a = math.sin((bx-ax)/2)*math.sin((bx-ax)/2) + math.cos(ax) * math.cos(bx)*math.sin((by-ay)/2)*math.sin((by-ay)/2)
-  c = 2 * math.atan2(math.sqrt(a), math.sqrt(1-a))
+  sdx = math.sin((bx - ax) * 0.5)
+  sdy = math.sin((by - ay) * 0.5)
+  a = sdx * sdx + math.cos(ax) * math.cos(bx) * sdy * sdy
+  c = 2.0 * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
 
   return R * c  # in meters
+
+
+_PARAMS_UPDATE_FRAMES = int(PARAMS_UPDATE_PERIOD / DT_MDL)
 
 
 class SmartCruiseControlMap:
@@ -88,6 +93,7 @@ class SmartCruiseControlMap:
 
     self.gps_location_service = get_gps_location_service(self.params)
     self.last_position = Coordinate(0.0, 0.0)
+    self._last_vel_json: str | bytes | None = None
     self.target_velocities = velocities_from_param("MapTargetVelocities", self.mem_params) or []
 
   def get_v_target_from_control(self) -> float:
@@ -100,7 +106,7 @@ class SmartCruiseControlMap:
     return self.a_ego
 
   def update_params(self):
-    if self.frame % int(PARAMS_UPDATE_PERIOD / DT_MDL) == 0:
+    if self.frame % _PARAMS_UPDATE_FRAMES == 0:
       self.enabled = self.params.get_bool("SmartCruiseControlMap")
 
   def update_calculations(self, sm: messaging.SubMaster) -> None:
@@ -109,21 +115,35 @@ class SmartCruiseControlMap:
     lat = self.last_position.latitude
     lon = self.last_position.longitude
 
-    self.target_velocities = velocities_from_param("MapTargetVelocities", self.mem_params) or []
+    raw_json = self.mem_params.get("MapTargetVelocities")
+    if raw_json != self._last_vel_json:
+      self._last_vel_json = raw_json
+      self.target_velocities = json.loads(raw_json) if raw_json is not None else []
+      if not self.target_velocities:
+        self.target_velocities = []
 
-    if self.last_position is None or self.target_velocities is None:
+    if self.last_position is None or not self.target_velocities:
+      if self.last_position is not None:
+        self.v_target = 100.0
+        self.target_lat = 0.0
+        self.target_lon = 0.0
       return
 
     min_dist = 1000
     min_idx = 0
     distances = []
+    lat_rad = lat * TO_RADIANS
+    lon_rad = lon * TO_RADIANS
+    cos_lat = math.cos(lat_rad)
 
     # find our location in the path
-    for i in range(len(self.target_velocities)):
-      target_velocity = self.target_velocities[i]
-      tlat = target_velocity["latitude"]
-      tlon = target_velocity["longitude"]
-      d = distance_to_point(lat * TO_RADIANS, lon * TO_RADIANS, tlat * TO_RADIANS, tlon * TO_RADIANS)
+    for i, target_velocity in enumerate(self.target_velocities):
+      tlat_rad = target_velocity["latitude"] * TO_RADIANS
+      tlon_rad = target_velocity["longitude"] * TO_RADIANS
+      sdx = math.sin((tlat_rad - lat_rad) * 0.5)
+      sdy = math.sin((tlon_rad - lon_rad) * 0.5)
+      ha = sdx * sdx + cos_lat * math.cos(tlat_rad) * sdy * sdy
+      d = R * (2.0 * math.atan2(math.sqrt(ha), math.sqrt(1.0 - ha)))
       distances.append(d)
       if d < min_dist:
         min_dist = d
@@ -133,48 +153,42 @@ class SmartCruiseControlMap:
     forward_points = self.target_velocities[min_idx:]
     forward_distances = distances[min_idx:]
 
+    # Hoist loop-invariant deceleration kinematics
+    v_ego = self.v_ego
+    a_ego = self.a_ego
+    a_diff = a_ego - TARGET_ACCEL
+    accel_t = abs(a_diff / TARGET_JERK)
+    min_accel_v = calculate_velocity(accel_t, TARGET_JERK, a_ego, v_ego)
+    base_accel_d = calculate_distance(accel_t, TARGET_JERK, a_ego, v_ego)
+    quad_a = 0.5 * TARGET_JERK
+    two_a = 2.0 * quad_a
+    b_sq = a_ego * a_ego
+
     # find velocities that we are within the distance we need to adjust for
     valid_velocities = []
-    for i in range(len(forward_points)):
-      target_velocity = forward_points[i]
-      tlat = target_velocity["latitude"]
-      tlon = target_velocity["longitude"]
+    for i, target_velocity in enumerate(forward_points):
       tv = target_velocity["velocity"]
-      if tv > self.v_ego:
+      if tv > v_ego:
         continue
 
       d = forward_distances[i]
 
-      a_diff = (self.a_ego - TARGET_ACCEL)
-      accel_t = abs(a_diff / TARGET_JERK)
-      min_accel_v = calculate_velocity(accel_t, TARGET_JERK, self.a_ego, self.v_ego)
-
-      max_d = 0
       if tv > min_accel_v:
         # calculate time needed based on target jerk
-        a = 0.5 * TARGET_JERK
-        b = self.a_ego
-        c = self.v_ego - tv
-        t_a = -1 * ((b**2 - 4 * a * c) ** 0.5 + b) / (2 * a)
-        t_b = ((b**2 - 4 * a * c) ** 0.5 - b) / (2 * a)
-        if not isinstance(t_a, complex) and t_a > 0:
-          t = t_a
-        else:
-          t = t_b
-        if isinstance(t, complex):
+        c = v_ego - tv
+        disc = b_sq - 4.0 * quad_a * c
+        if disc < 0.0:
           continue
-
-        max_d = max_d + calculate_distance(t, TARGET_JERK, self.a_ego, self.v_ego)
+        sqrt_disc = math.sqrt(disc)
+        t_a = -1.0 * (sqrt_disc + a_ego) / two_a
+        t = t_a if t_a > 0.0 else (sqrt_disc - a_ego) / two_a
+        max_d = calculate_distance(t, TARGET_JERK, a_ego, v_ego)
       else:
-        t = accel_t
-        max_d = calculate_distance(t, TARGET_JERK, self.a_ego, self.v_ego)
-
-        # calculate additional time needed based on target accel
         t = abs((min_accel_v - tv) / TARGET_ACCEL)
-        max_d += calculate_distance(t, 0, TARGET_ACCEL, min_accel_v)
+        max_d = base_accel_d + calculate_distance(t, 0, TARGET_ACCEL, min_accel_v)
 
       if d < max_d + tv * TARGET_OFFSET:
-        valid_velocities.append((float(tv), tlat, tlon))
+        valid_velocities.append((float(tv), target_velocity["latitude"], target_velocity["longitude"]))
 
     # Find the smallest velocity we need to adjust for
     min_v = 100.0
@@ -187,15 +201,12 @@ class SmartCruiseControlMap:
         target_lon = lon
 
     if self.v_target < min_v and not (self.target_lat == 0 and self.target_lon == 0):
-      for i in range(len(forward_points)):
-        target_velocity = forward_points[i]
-        tlat = target_velocity["latitude"]
-        tlon = target_velocity["longitude"]
+      for target_velocity in forward_points:
         tv = target_velocity["velocity"]
-        if tv > self.v_ego:
+        if tv > v_ego:
           continue
 
-        if tlat == self.target_lat and tlon == self.target_lon and tv == self.v_target:
+        if target_velocity["latitude"] == self.target_lat and target_velocity["longitude"] == self.target_lon and tv == self.v_target:
           return
 
       # not found so let's reset
@@ -255,7 +266,8 @@ class SmartCruiseControlMap:
     self.v_cruise = v_cruise
 
     self.update_params()
-    self.update_calculations(sm)
+    if self.enabled and self.long_enabled:
+      self.update_calculations(sm)
 
     self.is_enabled, self.is_active = self._update_state_machine()
 

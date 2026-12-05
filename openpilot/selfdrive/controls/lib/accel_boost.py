@@ -1,4 +1,3 @@
-import numpy as np
 from openpilot.common.constants import CV
 from openpilot.common.realtime import DT_MDL
 
@@ -6,6 +5,8 @@ ACCEL_BOOST_MAX = 0.2
 ACCEL_BOOST_RATE = 0.025
 ACCEL_BOOST_PER_OVERRIDE = 0.05
 ACCEL_BOOST_MIN_SPEED = 10 * CV.MPH_TO_MS
+_ACCEL_BOOST_MAX_SPEED = 2 * ACCEL_BOOST_MIN_SPEED
+_INV_SPEED_RANGE = 1.0 / ACCEL_BOOST_MIN_SPEED
 
 
 class AccelBoost:
@@ -16,11 +17,29 @@ class AccelBoost:
 
   def update(self, sm, output_a_target_e2e, output_a_target_mpc, a_cruise):
     enabled = sm['selfdriveState'].enabled
-    gas_pressed = sm['carState'].gasPressed
-    v_ego = sm['carState'].vEgo
-    speed_scale = np.interp(v_ego, [ACCEL_BOOST_MIN_SPEED, 2 * ACCEL_BOOST_MIN_SPEED], [0.0, 1.0])
-    boost_scale = speed_scale * np.interp(output_a_target_e2e, [-1.0, -0.5, 5.0], [0.0, 1.0, 1.0], right=0.0)
-    model_limited = output_a_target_e2e + self.total_boost * boost_scale < min(output_a_target_mpc, a_cruise) - 0.1
+    CS = sm['carState']
+    gas_pressed = CS.gasPressed
+    v_ego = CS.vEgo
+
+    if v_ego <= ACCEL_BOOST_MIN_SPEED:
+      speed_scale = 0.0
+    elif v_ego >= _ACCEL_BOOST_MAX_SPEED:
+      speed_scale = 1.0
+    else:
+      speed_scale = (v_ego - ACCEL_BOOST_MIN_SPEED) * _INV_SPEED_RANGE
+
+    if output_a_target_e2e > 5.0 or output_a_target_e2e <= -1.0:
+      accel_scale = 0.0
+    elif output_a_target_e2e >= -0.5:
+      accel_scale = 1.0
+    elif output_a_target_e2e == output_a_target_e2e:
+      accel_scale = (output_a_target_e2e + 1.0) * 2.0
+    else:
+      accel_scale = float('nan')
+
+    boost_scale = speed_scale * accel_scale
+    min_limit = output_a_target_mpc if output_a_target_mpc < a_cruise else a_cruise
+    model_limited = output_a_target_e2e + self.total_boost * boost_scale < min_limit - 0.1
 
     if not enabled or not gas_pressed:
       self.boost_this_override = 0.0

@@ -15,6 +15,7 @@ from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 GREEN_LIGHT_X_THRESHOLD = 30
 LEAD_DEPART_DIST_THRESHOLD = 1.0
 TRIGGER_TIMER_THRESHOLD = 0.3
+_PARAMS_UPDATE_FRAMES = int(PARAMS_UPDATE_PERIOD / DT_MDL)
 
 
 class E2EStates:
@@ -51,7 +52,7 @@ class E2EAlertsHelper:
     self.lead_depart_armed = False
 
   def _read_params(self) -> None:
-    if self.frame % int(PARAMS_UPDATE_PERIOD / DT_MDL) == 0:
+    if self.frame % _PARAMS_UPDATE_FRAMES == 0:
       self.green_light_alert_enabled = self._params.get_bool("GreenLightAlert")
       self.lead_depart_alert_enabled = self._params.get_bool("LeadDepartAlert")
 
@@ -59,10 +60,9 @@ class E2EAlertsHelper:
     CS = sm['carState']
     CC = sm['carControl']
 
-    model_x = sm['modelV2'].position.x
-    max_idx = len(model_x) - 1
-    self.has_lead = sm['radarState'].leadOne.present
-    lead_dRel = sm['radarState'].leadOne.dRel
+    lead_one = sm['radarState'].leadOne
+    self.has_lead = lead_one.present
+    lead_dRel = lead_one.dRel
 
     standstill = CS.standstill
     moving = not standstill and CS.vEgo > 0.1
@@ -76,7 +76,8 @@ class E2EAlertsHelper:
     # Green Light Alert
     green_light_trigger = False
     if self.green_light_state == E2EStates.ARMED:
-      if model_x[max_idx] > GREEN_LIGHT_X_THRESHOLD:
+      model_x = sm['modelV2'].position.x
+      if model_x[len(model_x) - 1] > GREEN_LIGHT_X_THRESHOLD:
         self.green_light_trigger_timer += 1
       else:
         self.green_light_trigger_timer = 0

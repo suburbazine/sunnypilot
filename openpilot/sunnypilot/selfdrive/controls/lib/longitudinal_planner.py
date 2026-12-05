@@ -24,7 +24,6 @@ LongitudinalPlanSource = custom.LongitudinalPlanSP.LongitudinalPlanSource
 class LongitudinalPlannerSP:
   def __init__(self, CP: structs.CarParams, CP_SP: structs.CarParamsSP, mpc):
     self.events_sp = EventsSP()
-    self.resolver = SpeedLimitResolver()
     self.scc = SmartCruiseControl()
     self.resolver = SpeedLimitResolver()
     self.sla = SpeedLimitAssist(CP, CP_SP)
@@ -39,11 +38,13 @@ class LongitudinalPlannerSP:
 
   def update_targets(self, sm: messaging.SubMaster, v_ego: float, a_ego: float, v_cruise: float) -> tuple[float, float]:
     CS = sm['carState']
-    v_cruise_cluster_kph = min(CS.vCruiseCluster, V_CRUISE_MAX)
+    v_cruise_cluster_raw = CS.vCruiseCluster
+    v_cruise_cluster_kph = v_cruise_cluster_raw if v_cruise_cluster_raw < V_CRUISE_MAX else V_CRUISE_MAX
     v_cruise_cluster = v_cruise_cluster_kph * CV.KPH_TO_MS
 
-    long_enabled = sm['carControl'].enabled
-    long_override = sm['carControl'].cruiseControl.override
+    CC = sm['carControl']
+    long_enabled = CC.enabled
+    long_override = CC.cruiseControl.override
 
     # Smart Cruise Control
     self.scc.update(sm, long_enabled, long_override, v_ego, a_ego, v_cruise)
@@ -56,16 +57,33 @@ class LongitudinalPlannerSP:
     self.sla.update(long_enabled, long_override, v_ego, a_ego, v_cruise_cluster, self.resolver.speed_limit,
                     self.resolver.speed_limit_final_last, has_speed_limit, self.resolver.distance, self.events_sp)
 
-    targets = {
-      LongitudinalPlanSource.cruise: (v_cruise, a_ego),
-      LongitudinalPlanSource.sccVision: (self.scc.vision.output_v_target, self.scc.vision.output_a_target),
-      LongitudinalPlanSource.sccMap: (self.scc.map.output_v_target, self.scc.map.output_a_target),
-      LongitudinalPlanSource.speedLimitAssist: (self.sla.output_v_target, self.sla.output_a_target),
-    }
+    # Tie-breaking order matches original dict insertion order: cruise -> sccVision -> sccMap -> speedLimitAssist
+    best_source = LongitudinalPlanSource.cruise
+    best_v = v_cruise
+    best_a = a_ego
 
-    self.source = min(targets, key=lambda k: targets[k][0])
-    self.output_v_target, self.output_a_target = targets[self.source]
-    return self.output_v_target, self.output_a_target
+    v_vis = self.scc.vision.output_v_target
+    if v_vis < best_v:
+      best_source = LongitudinalPlanSource.sccVision
+      best_v = v_vis
+      best_a = self.scc.vision.output_a_target
+
+    v_map = self.scc.map.output_v_target
+    if v_map < best_v:
+      best_source = LongitudinalPlanSource.sccMap
+      best_v = v_map
+      best_a = self.scc.map.output_a_target
+
+    v_sla = self.sla.output_v_target
+    if v_sla < best_v:
+      best_source = LongitudinalPlanSource.speedLimitAssist
+      best_v = v_sla
+      best_a = self.sla.output_a_target
+
+    self.source = best_source
+    self.output_v_target = best_v
+    self.output_a_target = best_a
+    return best_v, best_a
 
   def update(self, sm: messaging.SubMaster) -> None:
     if self.accel_boost_sp.update_params():

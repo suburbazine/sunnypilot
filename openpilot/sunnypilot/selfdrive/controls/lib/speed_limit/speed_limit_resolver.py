@@ -19,6 +19,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Polic
 SpeedLimitSource = custom.LongitudinalPlanSP.SpeedLimit.Source
 
 ALL_SOURCES = tuple(SpeedLimitSource.schema.enumerants.values())
+_PARAMS_UPDATE_FRAMES = int(PARAMS_UPDATE_PERIOD / DT_MDL)
 
 
 class SpeedLimitResolver:
@@ -90,18 +91,19 @@ class SpeedLimitResolver:
     return self.speed_limit_last > 0.
 
   def update_params(self):
-    if self.frame % int(PARAMS_UPDATE_PERIOD / DT_MDL) == 0:
+    if self.frame % _PARAMS_UPDATE_FRAMES == 0:
       self.policy = self.params.get("SpeedLimitPolicy", return_default=True)
       self.is_metric = self.params.get_bool("IsMetric")
       self.offset_type = self.params.get("SpeedLimitOffsetType", return_default=True)
       self.offset_value = self.params.get("SpeedLimitValueOffset", return_default=True)
 
   def _get_speed_limit_offset(self) -> float:
-    if self.offset_type == OffsetType.off:
+    offset_type = self.offset_type
+    if offset_type == OffsetType.off:
       return 0
-    elif self.offset_type == OffsetType.fixed:
+    elif offset_type == OffsetType.fixed:
       return float(self.offset_value * (CV.KPH_TO_MS if self.is_metric else CV.MPH_TO_MS))
-    elif self.offset_type == OffsetType.percentage:
+    elif offset_type == OffsetType.percentage:
       return float(self.offset_value * 0.01 * self.speed_limit)
     else:
       raise NotImplementedError("Offset not supported")
@@ -111,7 +113,6 @@ class SpeedLimitResolver:
     self.distance_solutions[source] = 0.
 
   def _get_from_car_state(self, sm: messaging.SubMaster) -> None:
-    self._reset_limit_sources(SpeedLimitSource.car)
     self.limit_solutions[SpeedLimitSource.car] = sm['carStateSP'].speedLimit
     self.distance_solutions[SpeedLimitSource.car] = 0.
 
@@ -130,14 +131,20 @@ class SpeedLimitResolver:
     speed_limit = map_data.speedLimit if map_data.speedLimitValid else 0.
     next_speed_limit = map_data.speedLimitAhead if map_data.speedLimitAheadValid else 0.
 
-    self._calculate_map_data_limits(sm, speed_limit, next_speed_limit)
+    self._calculate_map_data_limits(sm, speed_limit, next_speed_limit, gps_fix_age=gps_fix_age, map_data=map_data)
 
-  def _calculate_map_data_limits(self, sm: messaging.SubMaster, speed_limit: float, next_speed_limit: float) -> None:
-    gps_data = sm[self._gps_location_service]
-    map_data = sm['liveMapDataSP']
+  def _calculate_map_data_limits(self, sm: messaging.SubMaster, speed_limit: float, next_speed_limit: float,
+                                 gps_fix_age: float | None = None, map_data=None) -> None:
+    if gps_fix_age is None:
+      gps_data = sm[self._gps_location_service]
+      gps_fix_age = time.monotonic() - gps_data.unixTimestampMillis * 1e-3
+    if map_data is None:
+      map_data = sm['liveMapDataSP']
 
-    distance_since_fix = self.v_ego * (time.monotonic() - gps_data.unixTimestampMillis * 1e-3)
-    distance_to_speed_limit_ahead = max(0., map_data.speedLimitAheadDistance - distance_since_fix)
+    distance_since_fix = self.v_ego * gps_fix_age
+    distance_to_speed_limit_ahead = map_data.speedLimitAheadDistance - distance_since_fix
+    if distance_to_speed_limit_ahead < 0.:
+      distance_to_speed_limit_ahead = 0.
 
     self.limit_solutions[SpeedLimitSource.map] = speed_limit
     self.distance_solutions[SpeedLimitSource.map] = 0.
@@ -145,27 +152,32 @@ class SpeedLimitResolver:
     # FIXME-SP: this is not working as expected
     if 0. < next_speed_limit < self.v_ego:
       adapt_time = (next_speed_limit - self.v_ego) / LIMIT_ADAPT_ACC
-      adapt_distance = self.v_ego * adapt_time + 0.5 * LIMIT_ADAPT_ACC * adapt_time ** 2
+      adapt_distance = self.v_ego * adapt_time + 0.5 * LIMIT_ADAPT_ACC * (adapt_time * adapt_time)
 
       if distance_to_speed_limit_ahead <= adapt_distance:
         self.limit_solutions[SpeedLimitSource.map] = next_speed_limit
         self.distance_solutions[SpeedLimitSource.map] = distance_to_speed_limit_ahead
 
   def _get_source_solution_according_to_policy(self) -> custom.LongitudinalPlanSP.SpeedLimit.Source:
-    sources_for_policy = self._policy_to_sources_map[Policy(self.policy)]
+    policy = Policy(self.policy)
+    sources_for_policy = self._policy_to_sources_map[policy]
+    limit_solutions = self.limit_solutions
 
-    if Policy(self.policy) != Policy.combined:
+    if policy != Policy.combined:
       # They are ordered in the order of preference, so we pick the first that's non-zero
       for source in sources_for_policy:
-        if self.limit_solutions[source] > 0.:
+        if limit_solutions[source] > 0.:
           return source
       return SpeedLimitSource.none
 
-    sources_with_limits = [(s, limit) for s, limit in [(s, self.limit_solutions[s]) for s in sources_for_policy] if limit > 0.]
-    if sources_with_limits:
-      return min(sources_with_limits, key=lambda x: x[1])[0]
-
-    return SpeedLimitSource.none
+    best_source = SpeedLimitSource.none
+    best_limit = float('inf')
+    for s in sources_for_policy:
+      lim = limit_solutions[s]
+      if lim > 0. and lim < best_limit:
+        best_limit = lim
+        best_source = s
+    return best_source
 
   def _resolve_limit_sources(self, sm: messaging.SubMaster) -> tuple[float, float, custom.LongitudinalPlanSP.SpeedLimit.Source]:
     """Get limit solutions from each data source"""

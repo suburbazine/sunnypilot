@@ -17,6 +17,9 @@ class LatControlTorqueExt(NeuralNetworkLateralControl, LatControlTorqueExtOverri
   def update(self, CS, VM, pid, params, ff, pid_log, setpoint, measurement, calibrated_pose, roll_compensation,
              desired_lateral_accel, actual_lateral_accel, lateral_accel_deadzone, gravity_adjusted_lateral_accel,
              desired_curvature, actual_curvature, steer_limited_by_safety, output_torque):
+    if not self._jerk_aware_enabled and not (self.enabled and self.model_valid and self.has_nn_model):
+      return pid_log, output_torque
+
     self._ff = ff
     self._pid = pid
     self._pid_log = pid_log

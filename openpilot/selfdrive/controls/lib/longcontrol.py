@@ -1,4 +1,3 @@
-import numpy as np
 from opendbc.car.structs import car
 from openpilot.common.realtime import DT_CTRL
 from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N
@@ -43,6 +42,8 @@ class LongControl:
   def __init__(self, CP, CP_SP):
     self.CP = CP
     self.CP_SP = CP_SP
+    self._enable_gas_interceptor = bool(CP_SP.enableGasInterceptor)
+    self._stop_accel = float(CP.stopAccel)
     self.long_control_state = LongCtrlState.off
     self.pid = PIDController(0.0, (CP.longitudinalTuning.kiBP, CP.longitudinalTuning.kiV),
                              rate=1 / DT_CTRL)
@@ -51,30 +52,51 @@ class LongControl:
   def reset(self):
     self.pid.reset()
 
-  def update(self, active, CS, a_target, should_stop, accel_limits):
+  def update(self, active, CS, a_target, should_stop, accel_limits, v_ego=None):
     """Update longitudinal control. This updates the state machine and runs a PID loop"""
-    self.pid.neg_limit = accel_limits[0]
-    self.pid.pos_limit = accel_limits[1]
+    neg_limit = accel_limits[0]
+    pos_limit = accel_limits[1]
+    self.pid.neg_limit = neg_limit
+    self.pid.pos_limit = pos_limit
 
-    self.long_control_state = long_control_state_trans(self.CP_SP, active, self.long_control_state,
-                                                       should_stop, CS.brakePressed,
-                                                       CS.cruiseState.standstill)
-    if self.long_control_state == LongCtrlState.off:
+    state = self.long_control_state
+    if not active:
+      state = LongCtrlState.off
+    elif state == LongCtrlState.pid:
+      if should_stop:
+        state = LongCtrlState.stopping
+    else:
+      # Only read CS.brakePressed / CS.cruiseState.standstill when needed (off / stopping)
+      cruise_standstill = CS.cruiseState.standstill and not self._enable_gas_interceptor
+      starting_condition = not should_stop and not cruise_standstill and not CS.brakePressed
+      if state == LongCtrlState.off:
+        state = LongCtrlState.pid if starting_condition else LongCtrlState.stopping
+      elif state == LongCtrlState.stopping:
+        if starting_condition:
+          state = LongCtrlState.pid
+    self.long_control_state = state
+
+    if state == LongCtrlState.off:
       self.reset()
-      output_accel = 0.
+      output_accel = 0.0
 
-    elif self.long_control_state == LongCtrlState.stopping:
+    elif state == LongCtrlState.stopping:
       output_accel = self.last_output_accel
-      if output_accel > self.CP.stopAccel:
-        output_accel = min(output_accel, 0.0)
+      if output_accel > self._stop_accel:
+        output_accel = output_accel if output_accel < 0.0 else 0.0
         # TODO: can we just go straight to stopAccel?
         output_accel -= 1.0 * DT_CTRL  # m/s^2/s while trying to stop
       self.reset()
 
     else:  # LongCtrlState.pid
       error = a_target - CS.aEgo
-      output_accel = self.pid.update(error, speed=CS.vEgo,
+      speed = CS.vEgo if v_ego is None else v_ego
+      output_accel = self.pid.update(error, speed=speed,
                                      feedforward=a_target)
 
-    self.last_output_accel = np.clip(output_accel, accel_limits[0], accel_limits[1])
-    return self.last_output_accel
+    if output_accel < neg_limit:
+      output_accel = neg_limit
+    elif output_accel > pos_limit:
+      output_accel = pos_limit
+    self.last_output_accel = output_accel
+    return output_accel

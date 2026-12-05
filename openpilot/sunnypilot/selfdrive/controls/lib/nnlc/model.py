@@ -36,6 +36,12 @@ class NNTorqueModel:
       self.layers.append((W, b, activation))
 
     self.validate_layers()
+    self._compiled_layers = [
+      (W, b, None if activation == 'identity' else getattr(self, activation))
+      for W, b, activation in self.layers
+    ]
+    self._input_buf = np.zeros(self.input_size, dtype=np.float32)
+    self._scaled_buf = np.empty_like(self.input_mean, dtype=np.float32)
     self.check_for_friction_override()
 
   # Begin activation functions.
@@ -50,26 +56,34 @@ class NNTorqueModel:
   # End activation functions
 
   def forward(self, x):
-    for W, b, activation in self.layers:
-      x = getattr(self, activation)(x.dot(W) + b)
+    for W, b, act in self._compiled_layers:
+      x = x.dot(W) + b
+      if act is not None:
+        x = act(x)
     return x
 
   def evaluate(self, input_array):
     in_len = len(input_array)
+    buf = self._input_buf
     if in_len != self.input_size:
       # If the input is length 2-4, then it's a simplified evaluation.
       # In that case, need to add on zeros to fill out the input array to match the correct length.
-      if 2 <= in_len:
-        input_array = input_array + [0] * (self.input_size - in_len)
-      else:
+      if 2 <= in_len < self.input_size:
+        buf[:in_len] = input_array
+        buf[in_len:] = 0.0
+      elif in_len < 2:
         raise ValueError(f"Input array length {len(input_array)} must be length 2 or greater")
-
-    input_array = np.array(input_array, dtype=np.float32)
+      else:
+        buf = np.array(input_array, dtype=np.float32)
+    else:
+      buf[:] = input_array
 
     # Rescale the input array using the input_mean and input_std
-    input_array = (input_array - self.input_mean) / self.input_std
+    scaled = self._scaled_buf
+    np.subtract(buf, self.input_mean, out=scaled)
+    np.divide(scaled, self.input_std, out=scaled)
 
-    output_array = self.forward(input_array)
+    output_array = self.forward(scaled)
 
     return float(output_array[0, 0])
 

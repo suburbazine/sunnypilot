@@ -53,6 +53,7 @@ T_IDXS_LST = [index_function(idx, max_val=MAX_T, max_idx=N) for idx in range(N+1
 T_IDXS = np.array(T_IDXS_LST)
 FCW_IDXS = T_IDXS < 5.0
 T_DIFFS = np.diff(T_IDXS, prepend=[0.])
+_A_CHANGE_DECAY = tuple(float(np.interp(T_IDXS[i], [0.0, 1.0, 2.0], [1.0, 1.0, 0.0])) for i in range(N))
 COMFORT_BRAKE = 2.5
 STOP_DISTANCE = 6.0
 MIN_X_LEAD_FACTOR = 0.5
@@ -243,14 +244,17 @@ class LongitudinalMpc:
     # timers
     self.solve_time = 0.0
     self.x0 = np.zeros(X_DIM)
+    self._last_weights_key = None
     self.set_weights()
 
   def set_cost_weights(self, cost_weights, constraint_cost_weights):
+    self._last_weights_key = None
     W = np.asfortranarray(np.diag(cost_weights))
+    c4 = cost_weights[4]
     for i in range(N):
       # TODO don't hardcode A_CHANGE_COST idx
       # reduce the cost on (a-a_prev) later in the horizon.
-      W[4,4] = cost_weights[4] * np.interp(T_IDXS[i], [0.0, 1.0, 2.0], [1.0, 1.0, 0.0])
+      W[4, 4] = c4 * _A_CHANGE_DECAY[i]
       self.solver.cost_set(i, 'W', W)
     # Setting the slice without the copy make the array not contiguous,
     # causing issues with the C interface.
@@ -262,11 +266,15 @@ class LongitudinalMpc:
       self.solver.cost_set(i, 'Zl', Zl)
 
   def set_weights(self, prev_accel_constraint=True, personality=log.LongitudinalPersonality.standard):
+    weights_key = (bool(prev_accel_constraint), getattr(personality, 'raw', personality))
+    if weights_key == self._last_weights_key:
+      return
     jerk_factor = get_jerk_factor(personality)
     a_change_cost = A_CHANGE_COST if prev_accel_constraint else 0
     cost_weights = [X_EGO_OBSTACLE_COST, X_EGO_COST, V_EGO_COST, A_EGO_COST, jerk_factor * a_change_cost, jerk_factor * J_EGO_COST]
     constraint_cost_weights = [LIMIT_COST, LIMIT_COST, LIMIT_COST, DANGER_ZONE_COST]
     self.set_cost_weights(cost_weights, constraint_cost_weights)
+    self._last_weights_key = weights_key
 
   def set_cur_state(self, v, a):
     v_prev = self.x0[1]
@@ -301,9 +309,18 @@ class LongitudinalMpc:
     # MPC will not converge if immediate crash is expected
     # Clip lead distance to what is still possible to brake for
     min_x_lead = MIN_X_LEAD_FACTOR * (v_ego + v_lead) * (v_ego - v_lead) / (-ACCEL_MIN * 2)
-    x_lead = np.clip(x_lead, min_x_lead, 1e8)
-    v_lead = np.clip(v_lead, 0.0, 1e8)
-    a_lead = np.clip(a_lead, -10., 5.)
+    if x_lead < min_x_lead:
+      x_lead = min_x_lead
+    elif x_lead > 1e8:
+      x_lead = 1e8
+    if v_lead < 0.0:
+      v_lead = 0.0
+    elif v_lead > 1e8:
+      v_lead = 1e8
+    if a_lead < -10.0:
+      a_lead = -10.0
+    elif a_lead > 5.0:
+      a_lead = 5.0
     lead_xv = self.extrapolate_lead(x_lead, v_lead, a_lead, a_lead_tau)
     return lead_xv
 

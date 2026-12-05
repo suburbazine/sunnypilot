@@ -4,13 +4,14 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
-import numpy as np
+import math
 
 import openpilot.cereal.messaging as messaging
 from openpilot.cereal import custom
 from openpilot.common.params import Params
 from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.car.cruise import V_CRUISE_UNSET
+from openpilot.selfdrive.controls.lib.drive_helpers import _fast_interp
 from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control import MIN_V
 
@@ -18,6 +19,7 @@ VisionState = custom.LongitudinalPlanSP.SmartCruiseControl.VisionState
 
 ACTIVE_STATES = (VisionState.entering, VisionState.turning, VisionState.leaving)
 ENABLED_STATES = (VisionState.enabled, VisionState.overriding, *ACTIVE_STATES)
+_PARAMS_UPDATE_FRAMES = int(PARAMS_UPDATE_PERIOD / DT_MDL)
 
 _ENTERING_PRED_LAT_ACC_TH = 1.3  # Predicted Lat Acc threshold to trigger entering turn state.
 _ABORT_ENTERING_PRED_LAT_ACC_TH = 1.1  # Predicted Lat Acc threshold to abort entering state if speed drops.
@@ -76,28 +78,42 @@ class SmartCruiseControlVision:
     return V_CRUISE_UNSET
 
   def _update_params(self) -> None:
-    if self.frame % int(PARAMS_UPDATE_PERIOD / DT_MDL) == 0:
+    if self.frame % _PARAMS_UPDATE_FRAMES == 0:
       self.enabled = self.params.get_bool("SmartCruiseControlVision")
 
   def _update_calculations(self, sm: messaging.SubMaster) -> None:
     if not self.long_enabled:
       return
+
+    model_v2 = sm['modelV2']
+    rates = model_v2.orientationRate.z
+    vels = model_v2.velocity.x
+
+    v_ego = self.v_ego
+    self.current_lat_acc = (v_ego * v_ego) * abs(sm['controlsState'].curvature)
+
+    # get the 97th percentile lat accel from the model (exact match to np.percentile(..., 97))
+    predicted_lat_accels = sorted(abs(r) * v for r, v in zip(rates, vels, strict=True))
+    n = len(predicted_lat_accels)
+    idx = (n - 1) * 0.97
+    lo = int(idx)
+    hi = lo + 1
+    if hi < n:
+      self.max_pred_lat_acc = predicted_lat_accels[lo] + (idx - lo) * (predicted_lat_accels[hi] - predicted_lat_accels[lo])
     else:
-      rate_plan = np.array(np.abs(sm['modelV2'].orientationRate.z))
-      vel_plan = np.array(sm['modelV2'].velocity.x)
+      self.max_pred_lat_acc = float(predicted_lat_accels[lo])
 
-      self.current_lat_acc = self.v_ego ** 2 * abs(sm['controlsState'].curvature)
+    # get the maximum curve based on the current velocity
+    v_safe = v_ego if v_ego > 0.1 else 0.1  # ensure a value greater than 0 for calculations
+    max_curve = self.max_pred_lat_acc / (v_safe * v_safe)
 
-      # get the maximum lat accel from the model
-      predicted_lat_accels = rate_plan * vel_plan
-      self.max_pred_lat_acc = np.percentile(predicted_lat_accels, 97)
-
-      # get the maximum curve based on the current velocity
-      v_ego = max(self.v_ego, 0.1)  # ensure a value greater than 0 for calculations
-      max_curve = self.max_pred_lat_acc / (v_ego**2)
-
-      # Get the target velocity for the maximum curve
-      self.v_target = (_A_LAT_REG_MAX / max_curve) ** 0.5
+    # Get the target velocity for the maximum curve (preserve numpy float64 inf/nan semantics)
+    if max_curve > 0.0:
+      self.v_target = math.sqrt(_A_LAT_REG_MAX / max_curve)
+    elif max_curve == 0.0:
+      self.v_target = float('inf')
+    else:
+      self.v_target = float('nan')
 
   def _update_state_machine(self) -> tuple[bool, bool]:
     # ENABLED, ENTERING, TURNING, LEAVING, OVERRIDING
@@ -169,11 +185,11 @@ class SmartCruiseControlVision:
     # ENTERING
     elif self.state == VisionState.entering:
       # when not overshooting, target a smooth deceleration in preparation for a sharp turn to come.
-      a_target = np.interp(self.max_pred_lat_acc, _ENTERING_SMOOTH_DECEL_BP, _ENTERING_SMOOTH_DECEL_V)
+      a_target = _fast_interp(self.max_pred_lat_acc, _ENTERING_SMOOTH_DECEL_BP, _ENTERING_SMOOTH_DECEL_V)
     # TURNING
     elif self.state == VisionState.turning:
       # When turning, we provide a target acceleration that is comfortable for the lateral acceleration felt.
-      a_target = np.interp(self.current_lat_acc, _TURNING_ACC_BP, _TURNING_ACC_V)
+      a_target = _fast_interp(self.current_lat_acc, _TURNING_ACC_BP, _TURNING_ACC_V)
     # LEAVING
     elif self.state == VisionState.leaving:
       # When leaving, we provide a comfortable acceleration to regain speed.

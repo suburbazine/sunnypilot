@@ -1,5 +1,4 @@
 import math
-import numpy as np
 from collections import deque
 
 from openpilot.cereal import log
@@ -38,15 +37,19 @@ class LatControlTorque(LatControl):
   def __init__(self, CP, CP_SP, CI, dt):
     super().__init__(CP, CP_SP, CI, dt)
     self.torque_params = CP.lateralTuning.torque.as_builder()
+    self._lat_accel_offset = float(self.torque_params.latAccelOffset)
     self.torque_from_lateral_accel = CI.torque_from_lateral_accel()
     self.lateral_accel_from_torque = CI.lateral_accel_from_torque()
     self.pid = PIDController([INTERP_SPEEDS, KP_INTERP], KI, rate=1/self.dt)
     self.update_limits()
     self.steering_angle_deadzone_deg = self.torque_params.steeringAngleDeadzoneDeg
+    self._deadzone_rad = math.radians(self.steering_angle_deadzone_deg)
     self.lat_accel_request_buffer_len = int(LAT_ACCEL_REQUEST_BUFFER_SECONDS / self.dt)
+    self._min_lookahead_idx = -self.lat_accel_request_buffer_len + 1
+    self._two_dt = 2.0 * self.dt
     self.lat_accel_request_buffer = deque([0.] * self.lat_accel_request_buffer_len , maxlen=self.lat_accel_request_buffer_len)
     self.lookahead_frames = int(JERK_LOOKAHEAD_SECONDS / self.dt)
-    self.jerk_filter = FirstOrderFilter(0.0, 1 / (2 * np.pi * LP_FILTER_CUTOFF_HZ), self.dt)
+    self.jerk_filter = FirstOrderFilter(0.0, 1 / (2 * math.pi * LP_FILTER_CUTOFF_HZ), self.dt)
 
     self.extension = LatControlTorqueExt(self, CP, CP_SP, CI)
 
@@ -54,58 +57,93 @@ class LatControlTorque(LatControl):
     self.torque_params.latAccelFactor = latAccelFactor
     self.torque_params.latAccelOffset = latAccelOffset
     self.torque_params.friction = friction
+    self._lat_accel_offset = float(latAccelOffset)
     self.update_limits()
 
   def update_limits(self):
     self.pid.set_limits(self.lateral_accel_from_torque(self.steer_max, self.torque_params),
                         self.lateral_accel_from_torque(-self.steer_max, self.torque_params))
 
-  def update(self, active, CS, VM, params, steer_limited_by_safety, desired_curvature, calibrated_pose, curvature_limited, lat_delay):
+  def update(self, active, CS, VM, params, steer_limited_by_safety, desired_curvature, calibrated_pose, curvature_limited, lat_delay,
+             measured_curvature=None, pid_log=None):
+    ext = self.extension
     # Override torque params from extension
-    if self.extension.update_override_torque_params(self.torque_params):
+    if ext.update_override_torque_params(self.torque_params):
+      self._lat_accel_offset = float(self.torque_params.latAccelOffset)
       self.update_limits()
 
-    pid_log = log.ControlsState.LateralTorqueState.new_message()
+    if pid_log is None:
+      pid_log = log.ControlsState.LateralTorqueState.new_message()
     pid_log.version = VERSION
-    measured_curvature = -VM.calc_curvature(math.radians(CS.steeringAngleDeg - params.angleOffsetDeg), CS.vEgo, params.roll)
-    measurement = measured_curvature * CS.vEgo ** 2
-    future_desired_lateral_accel = desired_curvature * CS.vEgo ** 2
-    self.lat_accel_request_buffer.append(future_desired_lateral_accel)
 
-    roll_compensation = params.roll * ACCELERATION_DUE_TO_GRAVITY
-    curvature_deadzone = abs(VM.calc_curvature(math.radians(self.steering_angle_deadzone_deg), CS.vEgo, 0.0))
-    lateral_accel_deadzone = curvature_deadzone * CS.vEgo ** 2
+    v_ego = CS.vEgo
+    v_ego_sq = v_ego * v_ego
+    if measured_curvature is None:
+      measured_curvature = -VM.calc_curvature(math.radians(CS.steeringAngleDeg - params.angleOffsetDeg), v_ego, params.roll)
+    measurement = measured_curvature * v_ego_sq
+    future_desired_lateral_accel = desired_curvature * v_ego_sq
+    buf = self.lat_accel_request_buffer
+    buf.append(future_desired_lateral_accel)
 
-    delay_frames = int(np.clip(lat_delay / self.dt + 1, 1, self.lat_accel_request_buffer_len))
-    expected_lateral_accel = self.lat_accel_request_buffer[-delay_frames]
+    buf_len = self.lat_accel_request_buffer_len
+    raw_delay = lat_delay / self.dt + 1.0
+    if raw_delay < 1.0:
+      delay_frames = 1
+    elif raw_delay > buf_len:
+      delay_frames = buf_len
+    else:
+      delay_frames = int(raw_delay)
+    expected_lateral_accel = buf[-delay_frames]
     setpoint = expected_lateral_accel
     error = setpoint - measurement
 
-    lookahead_idx = int(np.clip(-delay_frames + self.lookahead_frames, -self.lat_accel_request_buffer_len+1, -2))
-    raw_lateral_jerk = (self.lat_accel_request_buffer[lookahead_idx+1] - self.lat_accel_request_buffer[lookahead_idx-1]) / (2 * self.dt)
+    lookahead_idx = -delay_frames + self.lookahead_frames
+    if lookahead_idx < self._min_lookahead_idx:
+      lookahead_idx = self._min_lookahead_idx
+    elif lookahead_idx > -2:
+      lookahead_idx = -2
+    raw_lateral_jerk = (buf[lookahead_idx + 1] - buf[lookahead_idx - 1]) / self._two_dt
     desired_lateral_jerk = self.jerk_filter.update(raw_lateral_jerk)
-    gravity_adjusted_future_lateral_accel = future_desired_lateral_accel - roll_compensation
-    ff = gravity_adjusted_future_lateral_accel
-    # latAccelOffset corrects roll compensation bias from device roll misalignment relative to car roll
-    ff -= self.torque_params.latAccelOffset
-    ff += get_friction(error + JERK_GAIN * desired_lateral_jerk, lateral_accel_deadzone, FRICTION_THRESHOLD, self.torque_params)
 
     if not active:
       output_torque = 0.0
-      pid_log.active = False
+      if pid_log.active:
+        pid_log.active = False
+        pid_log.error = 0.0
+        pid_log.p = 0.0
+        pid_log.i = 0.0
+        pid_log.d = 0.0
+        pid_log.f = 0.0
+        pid_log.output = 0.0
+        pid_log.actualLateralAccel = 0.0
+        pid_log.desiredLateralAccel = 0.0
+        pid_log.desiredLateralJerk = 0.0
+        pid_log.saturated = False
+      else:
+        pid_log.active = False
     else:
+      roll_compensation = params.roll * ACCELERATION_DUE_TO_GRAVITY
+      curvature_deadzone = abs(VM.calc_curvature(self._deadzone_rad, v_ego, 0.0))
+      lateral_accel_deadzone = curvature_deadzone * v_ego_sq
+      gravity_adjusted_future_lateral_accel = future_desired_lateral_accel - roll_compensation
+      ff = gravity_adjusted_future_lateral_accel
+      # latAccelOffset corrects roll compensation bias from device roll misalignment relative to car roll
+      ff -= self._lat_accel_offset
+      ff += get_friction(error + JERK_GAIN * desired_lateral_jerk, lateral_accel_deadzone, FRICTION_THRESHOLD, self.torque_params)
+
       # do error correction in lateral acceleration space, convert at end to handle non-linear torque responses correctly
       pid_log.error = float(error)
 
-      freeze_integrator = steer_limited_by_safety or CS.steeringPressed or CS.vEgo < 5
-      output_lataccel = self.pid.update(pid_log.error, speed=CS.vEgo, feedforward=ff, freeze_integrator=freeze_integrator)
+      freeze_integrator = steer_limited_by_safety or CS.steeringPressed or v_ego < 5
+      output_lataccel = self.pid.update(pid_log.error, speed=v_ego, feedforward=ff, freeze_integrator=freeze_integrator)
       output_torque = self.torque_from_lateral_accel(output_lataccel, self.torque_params)
 
       # Lateral acceleration torque controller extension updates
       # Overrides pid_log.error and output_torque
-      pid_log, output_torque = self.extension.update(CS, VM, self.pid, params, ff, pid_log, setpoint, measurement, calibrated_pose, roll_compensation,
-                                                     future_desired_lateral_accel, measurement, lateral_accel_deadzone, gravity_adjusted_future_lateral_accel,
-                                                     desired_curvature, measured_curvature, steer_limited_by_safety, output_torque)
+      if ext._jerk_aware_enabled or (ext.enabled and ext.model_valid and ext.has_nn_model):
+        pid_log, output_torque = ext.update(CS, VM, self.pid, params, ff, pid_log, setpoint, measurement, calibrated_pose, roll_compensation,
+                                            future_desired_lateral_accel, measurement, lateral_accel_deadzone, gravity_adjusted_future_lateral_accel,
+                                            desired_curvature, measured_curvature, steer_limited_by_safety, output_torque)
 
       pid_log.active = True
       pid_log.p = float(self.pid.p)

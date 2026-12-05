@@ -14,29 +14,41 @@ class LatControlPID(LatControl):
     self.ff_factor = CP.lateralTuning.pid.kf
     self.get_steer_feedforward = CI.get_steer_feedforward_function()
 
-  def update(self, active, CS, VM, params, steer_limited_by_safety, desired_curvature, calibrated_pose, curvature_limited, lat_delay):
-    pid_log = log.ControlsState.LateralPIDState.new_message()
-    pid_log.steeringAngleDeg = float(CS.steeringAngleDeg)
+  def update(self, active, CS, VM, params, steer_limited_by_safety, desired_curvature, calibrated_pose, curvature_limited, lat_delay,
+             measured_curvature=None, pid_log=None):
+    if pid_log is None:
+      pid_log = log.ControlsState.LateralPIDState.new_message()
+    steering_angle_deg = CS.steeringAngleDeg
+    v_ego = CS.vEgo
+    pid_log.steeringAngleDeg = float(steering_angle_deg)
     pid_log.steeringRateDeg = float(CS.steeringRateDeg)
 
-    angle_steers_des_no_offset = math.degrees(VM.get_steer_from_curvature(-desired_curvature, CS.vEgo, params.roll))
+    angle_steers_des_no_offset = math.degrees(VM.get_steer_from_curvature(-desired_curvature, v_ego, params.roll))
     angle_steers_des = angle_steers_des_no_offset + params.angleOffsetDeg
-    error = angle_steers_des - CS.steeringAngleDeg
+    error = angle_steers_des - steering_angle_deg
 
     pid_log.steeringAngleDesiredDeg = angle_steers_des
     pid_log.angleError = error
     if not active:
       output_torque = 0.0
-      pid_log.active = False
+      if pid_log.active:
+        pid_log.active = False
+        pid_log.p = 0.0
+        pid_log.i = 0.0
+        pid_log.f = 0.0
+        pid_log.output = 0.0
+        pid_log.saturated = False
+      else:
+        pid_log.active = False
 
     else:
       # offset does not contribute to resistive torque
-      ff = self.ff_factor * self.get_steer_feedforward(angle_steers_des_no_offset, CS.vEgo)
-      freeze_integrator = steer_limited_by_safety or CS.steeringPressed or CS.vEgo < 5
+      ff = self.ff_factor * self.get_steer_feedforward(angle_steers_des_no_offset, v_ego)
+      freeze_integrator = steer_limited_by_safety or CS.steeringPressed or v_ego < 5
 
       output_torque = self.pid.update(error,
                                 feedforward=ff,
-                                speed=CS.vEgo,
+                                speed=v_ego,
                                 freeze_integrator=freeze_integrator)
 
       pid_log.active = True

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import math
+import time
 import numpy as np
 from collections import deque
 from typing import Any
@@ -116,21 +117,40 @@ def laplacian_pdf(x: float, mu: float, b: float):
 
 def match_vision_to_track(v_ego: float, lead: capnp._DynamicStructReader, tracks: dict[int, Track]):
   offset_vision_dist = lead.x[0] - RADAR_TO_CAMERA
+  x_std = lead.xStd[0]
+  if x_std < 1e-4:
+    x_std = 1e-4
+  neg_y = -lead.y[0]
+  y_std = lead.yStd[0]
+  if y_std < 1e-4:
+    y_std = 1e-4
+  lead_v = lead.v[0]
+  v_std = lead.vStd[0]
+  if v_std < 1e-4:
+    v_std = 1e-4
 
-  def prob(c):
-    prob_d = laplacian_pdf(c.dRel, offset_vision_dist, lead.xStd[0])
-    prob_y = laplacian_pdf(c.yRel, -lead.y[0], lead.yStd[0])
-    prob_v = laplacian_pdf(c.vRel + v_ego, lead.v[0], lead.vStd[0])
-
+  exp = math.exp
+  best_track = None
+  best_prob = -1.0
+  for c in tracks.values():
+    prob_d = exp(-abs(c.dRel - offset_vision_dist) / x_std)
+    prob_y = exp(-abs(c.yRel - neg_y) / y_std)
+    prob_v = exp(-abs(c.vRel + v_ego - lead_v) / v_std)
     # This isn't exactly right, but it's a good heuristic
-    return prob_d * prob_y * prob_v
+    p = prob_d * prob_y * prob_v
+    if best_track is None or p > best_prob:
+      best_prob = p
+      best_track = c
 
-  track = max(tracks.values(), key=prob)
+  track = best_track
 
   # if no 'sane' match is found return -1
   # stationary radar points can be false positives
-  dist_sane = abs(track.dRel - offset_vision_dist) < max([(offset_vision_dist)*.25, 5.0])
-  vel_sane = (abs(track.vRel + v_ego - lead.v[0]) < 10) or (v_ego + track.vRel > 3)
+  dist_thresh = offset_vision_dist * 0.25
+  if dist_thresh < 5.0:
+    dist_thresh = 5.0
+  dist_sane = abs(track.dRel - offset_vision_dist) < dist_thresh
+  vel_sane = (abs(track.vRel + v_ego - lead_v) < 10) or (v_ego + track.vRel > 3)
   if dist_sane and vel_sane:
     return track
   else:
@@ -156,7 +176,7 @@ def get_RadarState_from_vision(lead_msg: capnp._DynamicStructReader, v_ego: floa
 
 def get_lead(v_ego: float, ready: bool, tracks: dict[int, Track], lead_msg: capnp._DynamicStructReader,
              model_v_ego: float, lead_prob: float, CP: structs.CarParams, CP_SP: structs.CarParamsSP,
-             low_speed_override: bool = True) -> dict[str, Any]:
+             low_speed_override: bool = True, use_custom_yrel: bool | None = None) -> dict[str, Any]:
   # Determine leads, this is where the essential logic happens
   if len(tracks) > 0 and ready and lead_prob > .5:
     track = match_vision_to_track(v_ego, lead_msg, tracks)
@@ -166,15 +186,22 @@ def get_lead(v_ego: float, ready: bool, tracks: dict[int, Track], lead_msg: capn
   lead_dict = {'present': False}
   if track is not None:
     lead_dict = track.get_RadarState(lead_prob)
-    lead_dict = get_custom_yrel(CP, CP_SP, lead_dict, lead_msg)
+    if use_custom_yrel is None:
+      lead_dict = get_custom_yrel(CP, CP_SP, lead_dict, lead_msg)
+    elif use_custom_yrel:
+      lead_dict['yRel'] = float(-lead_msg.y[0])
   elif (track is None) and ready and (lead_prob > .5):
     lead_dict = get_RadarState_from_vision(lead_msg, v_ego, model_v_ego, lead_prob)
 
-  if low_speed_override:
-    low_speed_tracks = [c for c in tracks.values() if c.potential_low_speed_lead(v_ego)]
-    if len(low_speed_tracks) > 0:
-      closest_track = min(low_speed_tracks, key=lambda c: c.dRel)
+  if low_speed_override and v_ego < V_EGO_STATIONARY and tracks:
+    closest_track = None
+    closest_d = float('inf')
+    for c in tracks.values():
+      if c.potential_low_speed_lead(v_ego) and c.dRel < closest_d:
+        closest_d = c.dRel
+        closest_track = c
 
+    if closest_track is not None:
       # Only choose new track if it is actually closer than the previous one
       if (not lead_dict['present']) or (closest_track.dRel < lead_dict['dRel']):
         lead_dict = closest_track.get_RadarState()
@@ -195,6 +222,10 @@ class RadarD:
   def __init__(self, CP: structs.CarParams, CP_SP: structs.CarParams, delay: float = 0.0):
     self.CP = CP
     self.CP_SP = CP_SP
+    self._use_custom_yrel = (
+      CP.brand == "hyundai" and bool(CP_SP.flags & HyundaiFlagsSP.ENHANCED_SCC or
+                                     CP.flags & (HyundaiFlags.CANFD_CAMERA_SCC | HyundaiFlags.CAMERA_SCC))
+    )
 
     self.current_time = 0.0
     self.tracks: dict[int, Track] = {}
@@ -205,6 +236,8 @@ class RadarD:
     self.v_ego_hist = deque([0.0], maxlen=int(round(delay / DT_MDL))+1)
     self.last_v_ego_frame = -1
 
+    self._radar_msg: capnp._DynamicStructBuilder | None = None
+    self._radar_state_ref: capnp._DynamicStructBuilder | None = None
     self.radar_state: capnp._DynamicStructBuilder | None = None
     self.radar_state_valid = False
 
@@ -218,57 +251,73 @@ class RadarD:
       self.v_ego_hist.append(self.v_ego)
       self.last_v_ego_frame = sm.recv_frame['carState']
 
-    ar_pts = {pt.trackId: [pt.dRel, pt.yRel, pt.vRel] for pt in rr.points}
+    ar_pts = {pt.trackId: (pt.dRel, pt.yRel, pt.vRel) for pt in rr.points}
 
     # *** remove missing points from meta data ***
-    for ids in list(self.tracks.keys()):
+    tracks = self.tracks
+    for ids in list(tracks.keys()):
       if ids not in ar_pts:
-        self.tracks.pop(ids, None)
+        tracks.pop(ids, None)
 
     # *** compute the tracks ***
-    for ids in ar_pts:
-      rpt = ar_pts[ids]
-
+    v_ego_hist_0 = self.v_ego_hist[0]
+    for ids, rpt in ar_pts.items():
       # align v_ego by a fixed time to align it with the radar measurement
-      v_lead = rpt[2] + self.v_ego_hist[0]
+      v_lead = rpt[2] + v_ego_hist_0
 
       # create the track if it doesn't exist or it's a new track
-      if ids not in self.tracks:
-        self.tracks[ids] = Track(ids, v_lead, self.kalman_params)
-      self.tracks[ids].update(rpt[0], rpt[1], rpt[2], v_lead)
+      track = tracks.get(ids)
+      if track is None:
+        track = Track(ids, v_lead, self.kalman_params)
+        tracks[ids] = track
+      track.update(rpt[0], rpt[1], rpt[2], v_lead)
 
     # *** publish radarState ***
     self.radar_state_valid = sm.all_checks()
-    self.radar_state = log.RadarState.new_message()
-    self.radar_state.mdMonoTime = sm.logMonoTime['modelV2']
-    self.radar_state.radarErrors = rr.errors
+    self._radar_msg = messaging.new_message("radarState")
+    radar_state = self._radar_msg.radarState
+    self._radar_state_ref = radar_state
+    self.radar_state = radar_state
+    radar_state.mdMonoTime = sm.logMonoTime['modelV2']
+    radar_state.radarErrors = rr.errors
 
-    if len(sm['modelV2'].velocity.x):
-      model_v_ego = sm['modelV2'].velocity.x[0]
+    model_v2 = sm['modelV2']
+    vel_x = model_v2.velocity.x
+    if len(vel_x):
+      model_v_ego = vel_x[0]
     else:
       model_v_ego = self.v_ego
-    leads_v3 = sm['modelV2'].leadsV3
+    leads_v3 = model_v2.leadsV3
     if len(leads_v3) > 1:
       for i in range(2):
         # Asymmetric filter on lead prob to keep lead when uncertain
         lead_prob = leads_v3[i].prob
-        if lead_prob > self.lead_prob_filters[i].x:
-          self.lead_prob_filters[i].x = lead_prob
+        flt = self.lead_prob_filters[i]
+        if lead_prob > flt.x:
+          flt.x = lead_prob
         else:
-          self.lead_prob_filters[i].update(lead_prob)
+          flt.update(lead_prob)
 
-      self.radar_state.leadOne = get_lead(self.v_ego, self.ready, self.tracks, leads_v3[0], model_v_ego, self.lead_prob_filters[0].x,
-                                          self.CP, self.CP_SP, low_speed_override=True)
-      self.radar_state.leadTwo = get_lead(self.v_ego, self.ready, self.tracks, leads_v3[1], model_v_ego, self.lead_prob_filters[1].x,
-                                          self.CP, self.CP_SP, low_speed_override=False)
+      radar_state.leadOne = get_lead(self.v_ego, self.ready, tracks, leads_v3[0], model_v_ego, self.lead_prob_filters[0].x,
+                                     self.CP, self.CP_SP, low_speed_override=True, use_custom_yrel=self._use_custom_yrel)
+      radar_state.leadTwo = get_lead(self.v_ego, self.ready, tracks, leads_v3[1], model_v_ego, self.lead_prob_filters[1].x,
+                                     self.CP, self.CP_SP, low_speed_override=False, use_custom_yrel=self._use_custom_yrel)
 
   def publish(self, pm: messaging.PubMaster):
     assert self.radar_state is not None
 
-    radar_msg = messaging.new_message("radarState")
-    radar_msg.valid = self.radar_state_valid
-    radar_msg.radarState = self.radar_state
-    pm.send("radarState", radar_msg)
+    if self._radar_msg is not None and self.radar_state is self._radar_state_ref:
+      radar_msg = self._radar_msg
+      self._radar_msg = None
+      self._radar_state_ref = None
+      radar_msg.logMonoTime = time.monotonic_ns()
+      radar_msg.valid = self.radar_state_valid
+      pm.send("radarState", radar_msg)
+    else:
+      radar_msg = messaging.new_message("radarState")
+      radar_msg.valid = self.radar_state_valid
+      radar_msg.radarState = self.radar_state
+      pm.send("radarState", radar_msg)
 
 
 # fuses camera and radar data for best lead detection
