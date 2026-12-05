@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import requests
 from openpilot.common.params import Params
-from openpilot.common.realtime import Ratekeeper
+from openpilot.common.realtime import Ratekeeper, set_core_affinity
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.hardware.hw import Paths
 
@@ -175,8 +175,33 @@ def _remove_file(path: str) -> None:
     os.remove(path)
 
 
+_ACTIVE_SIG_KEYS: tuple[str, ...] = (*ACTIVE_BUNDLE_KEYS.values(), "ModelRunnerTypeCache")
+FAILED_FETCH_RETRY_NS = int(30.0 * 1e9)  # backoff when offline & manifest sync fails, bypassed on explicit UI refresh
+
+
+def _param_file_sig(params: Params, key: str) -> tuple[int, int, int] | None | object:
+  """Return (ino, mtime_ns, size) for a param file, None if absent, or a unique sentinel if path is mocked."""
+  try:
+    path = params.get_param_path(key)
+  except Exception:
+    return object()
+  if not isinstance(path, (str, bytes, os.PathLike)):
+    return object()
+  try:
+    st = os.stat(path)
+    return (st.st_ino, st.st_mtime_ns, st.st_size)
+  except OSError:
+    return None
+
+
 class ModelManagerSP:
   """Manages model downloads and status reporting"""
+  _cached_status_bytes: bytes | None = None
+  _source_sigs: dict[str, tuple[int, tuple[int, int, int] | None | object, tuple[int, int, int] | None | object]] | None = None
+  _last_failed_fetch: dict[str, int] | None = None
+  _active_sig: tuple[tuple[int, int, int] | None | object, ...] | None = None
+  _state_initialized: bool = False
+  _needs_qcom_seed: bool = False
 
   def __init__(self):
     self.params = Params()
@@ -191,6 +216,12 @@ class ModelManagerSP:
     self._block_size = 128 * 1000  # 128 KB network read blocks
     self._download_start_times: dict[str, float] = {}  # Track start time per model
     self._download_ref: bytes | str | None = None
+    self._cached_status_bytes = None
+    self._source_sigs = {}
+    self._last_failed_fetch = {}
+    self._active_sig = None
+    self._state_initialized = False
+    self._needs_qcom_seed = False
 
   def _download_interrupted(self) -> bool:
     # only removal cancels: a different ref is a queued selection that
@@ -377,8 +408,12 @@ class ModelManagerSP:
     """Processes a single model download including verification"""
     await self._process_artifact(model.artifact, destination_path)
 
-  def _report_status(self) -> None:
+  def _report_status(self, *, force_rebuild: bool = True) -> None:
     """Reports current status through messaging system"""
+    if not force_rebuild and self._cached_status_bytes is not None:
+      self.pm.send('modelManagerSP', self._cached_status_bytes)
+      return
+
     msg = messaging.new_message('modelManagerSP', valid=True)
     model_manager_state = msg.modelManagerSP
     if self.selected_bundle:
@@ -388,7 +423,9 @@ class ModelManagerSP:
       model_manager_state.activeBundle = self.active_bundle
 
     model_manager_state.availableBundles = self.available_models
-    self.pm.send('modelManagerSP', msg)
+    payload = msg.to_bytes()
+    self._cached_status_bytes = payload
+    self.pm.send('modelManagerSP', payload)
 
   async def _download_bundle(self, model_bundle: custom.ModelManagerSP.ModelBundle, destination_path: str, source: str) -> None:
     self.selected_bundle = model_bundle
@@ -456,6 +493,96 @@ class ModelManagerSP:
         self.selected_bundle = None
       finally:
         self._release_download_ref()
+        self._cached_status_bytes = None
+        self._active_sig = None
+
+  def _refresh_sources(self) -> bool:
+    """Reload model catalogs only when uncached, expired, or changed on disk."""
+    if self._source_sigs is None:
+      self._source_sigs = {}
+    if self._last_failed_fetch is None:
+      self._last_failed_fetch = {}
+    sources_changed = False
+    now_ns = time.monotonic_ns()
+    for source in ModelFetcher.MODEL_SOURCES:
+      cache = self.model_fetcher.model_caches[source]
+      sync_file_sig = _param_file_sig(self.params, cache._LAST_SYNC_KEY)
+      cache_sig = _param_file_sig(self.params, cache._CACHE_KEY)
+      prev_sig = self._source_sigs.get(source)
+      if prev_sig is not None and prev_sig[1] == sync_file_sig:
+        last_sync = prev_sig[0]
+      else:
+        last_sync = self.params.get(cache._LAST_SYNC_KEY) or 0
+      cur_sig = (last_sync, sync_file_sig, cache_sig)
+      sig_changed = cur_sig != prev_sig
+      expired = (last_sync == 0) or (now_ns - last_sync) >= cache.cache_timeout
+
+      # When offline, a failed fetch leaves last_sync expired (0); avoid hammering DNS and
+      # re-parsing the fallback manifest every 1 s unless the user triggered an explicit refresh.
+      last_fail_ns = self._last_failed_fetch.get(source)
+      in_retry_backoff = (
+        not sig_changed
+        and source in self.source_models
+        and last_fail_ns is not None
+        and (now_ns - last_fail_ns) < FAILED_FETCH_RETRY_NS
+      )
+
+      if source not in self.source_models or sig_changed or (expired and not in_retry_backoff):
+        self.source_models[source] = self.model_fetcher.get_bundles_for_source(source)
+        new_sync = self.params.get(cache._LAST_SYNC_KEY) or 0
+        new_sync_sig = _param_file_sig(self.params, cache._LAST_SYNC_KEY)
+        new_cache_sig = _param_file_sig(self.params, cache._CACHE_KEY)
+        self._source_sigs[source] = (new_sync, new_sync_sig, new_cache_sig)
+        post_ns = time.monotonic_ns()
+        new_expired = (new_sync == 0) or (post_ns - new_sync) >= cache.cache_timeout
+        if new_expired:
+          self._last_failed_fetch[source] = post_ns
+        else:
+          self._last_failed_fetch.pop(source, None)
+        sources_changed = True
+    return sources_changed
+
+  def _step(self) -> None:
+    self.sm.update(0)
+    prev_chestnut = self.chestnut_present
+    self.chestnut_present = self.sm['deviceState'].chestnutPresent
+    chestnut_changed = self.chestnut_present != prev_chestnut
+
+    sources_changed = self._refresh_sources()
+    if not self._state_initialized or sources_changed or chestnut_changed:
+      self.available_models = self.source_models[ModelFetcher.active_source(self.chestnut_present)]
+
+    active_sig = tuple(_param_file_sig(self.params, key) for key in _ACTIVE_SIG_KEYS)
+    bundles_changed = (
+      not self._state_initialized
+      or sources_changed
+      or chestnut_changed
+      or active_sig != self._active_sig
+    )
+    if bundles_changed:
+      validate_active_bundles(self.params, self.source_models)
+      self.active_bundle = get_active_bundle(self.params, chestnut=self.chestnut_present)
+      self._needs_qcom_seed = (
+        get_selected_bundle(self.params, "chestnut") is not None
+        and get_selected_bundle(self.params, "qcom") is None
+      )
+      self._active_sig = tuple(_param_file_sig(self.params, key) for key in _ACTIVE_SIG_KEYS)
+
+    if self._needs_qcom_seed and self.params.get("ModelManager_DownloadRef") is None:
+      from openpilot.sunnypilot.models.model_name import DEFAULT_MODEL_REF
+      self.params.put("ModelManager_DownloadRef", DEFAULT_MODEL_REF)
+
+    self._process_download_requests()
+
+    cleared_cache = False
+    if self.params.get("ModelManager_ClearCache"):
+      self.clear_model_cache()
+      self.params.remove("ModelManager_ClearCache")
+      cleared_cache = True
+
+    self._state_initialized = True
+    state_changed = sources_changed or chestnut_changed or bundles_changed or cleared_cache
+    self._report_status(force_rebuild=state_changed)
 
   def main_thread(self) -> None:
     """Main thread for model management"""
@@ -463,25 +590,7 @@ class ModelManagerSP:
 
     while True:
       try:
-        self.sm.update(0)
-        self.chestnut_present = self.sm['deviceState'].chestnutPresent
-        self.source_models = {source: self.model_fetcher.get_bundles_for_source(source) for source in ModelFetcher.MODEL_SOURCES}
-        self.available_models = self.source_models[ModelFetcher.active_source(self.chestnut_present)]
-        validate_active_bundles(self.params, self.source_models)
-        self.active_bundle = get_active_bundle(self.params, chestnut=self.chestnut_present)
-
-        if get_selected_bundle(self.params, "chestnut") is not None and get_selected_bundle(self.params, "qcom") is None:
-          if self.params.get("ModelManager_DownloadRef") is None:
-            from openpilot.sunnypilot.models.model_name import DEFAULT_MODEL_REF
-            self.params.put("ModelManager_DownloadRef", DEFAULT_MODEL_REF)
-
-        self._process_download_requests()
-
-        if self.params.get("ModelManager_ClearCache"):
-          self.clear_model_cache()
-          self.params.remove("ModelManager_ClearCache")
-
-        self._report_status()
+        self._step()
         rk.keep_time()
 
       except Exception as e:
@@ -509,6 +618,11 @@ class ModelManagerSP:
       cloudlog.exception(f"Error clearing model cache: {str(e)}")
 
 def main():
+  set_core_affinity([0, 1, 2, 3])
+  try:
+    os.nice(10)
+  except Exception:
+    pass
   ModelManagerSP().main_thread()
 
 
