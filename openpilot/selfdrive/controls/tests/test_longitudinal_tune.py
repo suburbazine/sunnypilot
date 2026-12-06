@@ -21,12 +21,13 @@ from openpilot.selfdrive.controls.lib.longitudinal_planner import (
 LP = log.LongitudinalPersonality
 
 
-def _make_sm(personality, v_ego=15.0, plan_v=18.0):
+def _make_sm(personality, v_ego=15.0, plan_v=18.0, lead_present=False, d_rel=100.0):
   pos = SimpleNamespace(x=[0.0, plan_v * 10.0], t=[0.0, 10.0])
   return {
     'selfdriveState': SimpleNamespace(personality=personality),
     'modelV2': SimpleNamespace(position=pos),
     'carState': SimpleNamespace(vEgo=v_ego),
+    'radarState': SimpleNamespace(leadOne=SimpleNamespace(present=lead_present, dRel=d_rel)),
   }
 
 
@@ -68,14 +69,55 @@ class TestLongitudinalTune(OpenpilotTestCase):
   def test_accel_boost_does_not_fight_model_braking(self):
     ab = AccelBoost()
     sm = _make_sm(LP.relaxed, v_ego=15.0, plan_v=18.0)
-    # Warm up boost on clear-road acceleration
+    # Warm up boost on clear-road acceleration (mAcc = 0.30)
     for _ in range(40):
-      boosted = ab.update(sm, 0.10, 0.0)
-    assert boosted > 0.35
+      boosted = ab.update(sm, 0.30, 0.0)
+    assert boosted > 0.60
 
-    # When model genuinely brakes (-0.30), bias drops immediately and never fights braking
-    braking_out = ab.update(sm, -0.30, 0.0)
-    assert braking_out == -0.30
+    # Steady speed-hold / slight coast (<= 0.05) and braking must NEVER receive positive boost
+    assert ab.update(sm, 0.01, 0.0) == 0.01
+    assert ab.update(sm, -0.05, 0.0) == -0.05
+    assert ab.update(sm, -0.11, 0.0) == -0.11
+    assert ab.update(sm, -0.30, 0.0) == -0.30
+    assert ab.update(sm, -3.50, 0.0) == -3.50
+
+  def test_accel_boost_gated_on_close_lead_standstill_and_turning_lead_clear(self):
+    ab = AccelBoost()
+    # Close lead (6 m) at low speed (seg 17 scenario): zero boost!
+    sm_close = _make_sm(LP.relaxed, v_ego=0.5, plan_v=5.0, lead_present=True, d_rel=6.0)
+    for _ in range(20):
+      assert ab.update(sm_close, 0.29, 0.0) == 0.29
+
+    # Close lead (10 m) at 15 m/s: zero boost!
+    sm_mid = _make_sm(LP.relaxed, v_ego=15.0, plan_v=18.0, lead_present=True, d_rel=10.0)
+    for _ in range(10):
+      assert ab.update(sm_mid, 0.30, 0.0) == 0.30
+
+    # Turning lead clears: boost ramps in gently over ~1.5 s instead of lunging on frame 1
+    sm_clear = _make_sm(LP.relaxed, v_ego=15.0, plan_v=18.0, lead_present=False, d_rel=100.0)
+    first_frame = ab.update(sm_clear, 0.30, 0.0)
+    assert first_frame < 0.35  # calm right after lead clears
+    for _ in range(40):
+      recovered = ab.update(sm_clear, 0.30, 0.0)
+    assert recovered > 0.55  # full boost returns smoothly on open road
+
+  def test_longcontrol_emergency_brake_clears_positive_integrator(self):
+    cp = SimpleNamespace(stopAccel=-2.0, longitudinalTuning=SimpleNamespace(kiBP=[0.0], kiV=[0.1]))
+    cp_sp = SimpleNamespace(enableGasInterceptor=False)
+    lc = LongControl(cp, cp_sp)
+    cs = SimpleNamespace(
+      vEgo=20.0, aEgo=0.0, gasPressed=False, brakePressed=False,
+      cruiseState=SimpleNamespace(standstill=False),
+    )
+    # Build up positive uphill integral windup
+    for _ in range(80):
+      lc.update(True, cs, 0.8, False, (-3.5, 2.0))
+    assert lc.pid.i > 0.05
+
+    # Sudden emergency stop (-3.5 m/s^2): positive integrator clears immediately and output reaches full -3.5 m/s^2
+    out = lc.update(True, cs, -3.5, False, (-3.5, 2.0))
+    assert lc.pid.i <= 0.0
+    assert out == -3.5
 
   def test_damped_cruise_no_oscillation_on_delayed_plant(self):
     dt = 0.05

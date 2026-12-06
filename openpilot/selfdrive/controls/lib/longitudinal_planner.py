@@ -207,8 +207,15 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     cruise_should_stop = should_stop(v_ego, self.a_cruise)
 
     boost_curve_gate = curve_offset if curve_offset != 0.0 else (-1.0 if (self.source in _CORNER_SOURCES and self.a_cruise < -0.1) else 0.0)
-    output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, boost_curve_gate)
-    output_a_target_e2e = shape_e2e_accel(output_a_target_e2e, pos_accel_scale, comfort_brake_scale)
+    lead_one = sm['radarState'].leadOne
+    hard_brake_pred = bool(getattr(getattr(model_v2, 'meta', None), 'hardBrakePredicted', False))
+    urgent_brake_guard = self.fcw or hard_brake_pred or v_ego < 5.0 or (lead_one.present and lead_one.dRel < 15.0)
+    if urgent_brake_guard and (self.fcw or hard_brake_pred):
+      self.accel_boost.reset()
+    else:
+      output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, boost_curve_gate)
+    eff_brake_scale = comfort_brake_scale if not urgent_brake_guard else max(comfort_brake_scale, 1.0)
+    output_a_target_e2e = shape_e2e_accel(output_a_target_e2e, pos_accel_scale, eff_brake_scale)
 
     # Select minimum acceleration candidate (matches min() tie-breaking order: mpc -> cruise -> e2e)
     output_a_target = output_a_target_mpc

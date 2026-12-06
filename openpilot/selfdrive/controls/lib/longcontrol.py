@@ -94,6 +94,9 @@ class LongControl:
       gas_pressed = CS.gasPressed
       if gas_pressed:
         self.pid.i = 0.0
+      elif a_target < -0.5 and self.pid.i > 0.0:
+        # Never let positive uphill integral trim fight firm or emergency braking
+        self.pid.i = 0.0
       output_accel = self.pid.update(error, speed=speed,
                                      feedforward=a_target,
                                      freeze_integrator=gas_pressed)
