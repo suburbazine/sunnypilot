@@ -91,8 +91,12 @@ class LongControl:
     else:  # LongCtrlState.pid
       error = a_target - CS.aEgo
       speed = CS.vEgo if v_ego is None else v_ego
+      gas_pressed = CS.gasPressed
+      if gas_pressed:
+        self.pid.i = 0.0
       output_accel = self.pid.update(error, speed=speed,
-                                     feedforward=a_target)
+                                     feedforward=a_target,
+                                     freeze_integrator=gas_pressed)
 
     if output_accel < neg_limit:
       output_accel = neg_limit

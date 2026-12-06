@@ -16,12 +16,48 @@ from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N, _fast_inte
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
 from openpilot.common.swaglog import cloudlog
 
-from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP
+from openpilot.cereal import log
+from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import (
+  LongitudinalPlannerSP,
+  LongitudinalPlanSource as SPLongPlanSource,
+)
 
 J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
 J_CRUISE_BP = [0., 10.0, 25., 40.]
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 A_CRUISE_MIN = -0.5
+_CORNER_SOURCES = (SPLongPlanSource.sccVision, SPLongPlanSource.sccMap)
+# Comfort braking scaling fades cleanly back to 1.0 by -1.8 m/s^2 so hard/emergency braking is never softened
+_COMFORT_BRAKE_FADE_BP = (-1.8, -1.2)
+
+
+def get_personality_dynamics(personality=log.LongitudinalPersonality.standard) -> tuple[float, float, float, float, float, float]:
+  """Return (pos_accel_scale, a_cruise_max, j_pos_scale, j_neg_scale, comfort_brake_scale, corner_decel_min).
+
+  Inverted accel/brake profiles:
+  - aggressive (close follow): careful acceleration, high/firm braking & corner entry decel
+  - standard (normal follow): balanced acceleration and braking
+  - relaxed (far follow): aggressive acceleration, softer comfort braking (full emergency braking preserved)
+  """
+  if personality == log.LongitudinalPersonality.aggressive:
+    return (0.85, 1.40, 0.75, 1.25, 1.10, -1.80)
+  elif personality == log.LongitudinalPersonality.relaxed:
+    return (1.00, ACCEL_MAX, 1.25, 0.75, 0.82, -1.25)
+  return (1.00, ACCEL_MAX, 1.00, 1.00, 1.00, -1.50)
+
+
+def shape_e2e_accel(a_e2e: float, pos_accel_scale: float, comfort_brake_scale: float) -> float:
+  if a_e2e > 0.0:
+    return a_e2e * pos_accel_scale
+  if a_e2e < -0.10 and comfort_brake_scale != 1.0:
+    if a_e2e <= _COMFORT_BRAKE_FADE_BP[0]:
+      return a_e2e
+    if a_e2e >= _COMFORT_BRAKE_FADE_BP[1]:
+      return a_e2e * comfort_brake_scale
+    w = (a_e2e - _COMFORT_BRAKE_FADE_BP[0]) / (_COMFORT_BRAKE_FADE_BP[1] - _COMFORT_BRAKE_FADE_BP[0])
+    scale = 1.0 + w * (comfort_brake_scale - 1.0)
+    return a_e2e * scale
+  return a_e2e
 
 
 def _build_interp_matrix(x, xp) -> np.ndarray:
@@ -48,16 +84,19 @@ _MPC_TRAJ_MAT = _build_interp_matrix(CONTROL_N_T_IDX, T_IDXS_MPC)
 _MPC_J_MAT = _build_interp_matrix(CONTROL_N_T_IDX, T_IDXS_MPC[:-1])
 
 
-def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, a_target_prev, dt):
-  target_accel = smooth_value(v_cruise - v_ego, a_cruise_prev, tau=1.0, dt=dt)
-  if target_accel < A_CRUISE_MIN:
-    target_accel = A_CRUISE_MIN
-  elif target_accel > ACCEL_MAX:
-    target_accel = ACCEL_MAX
+def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, a_target_prev, dt, a_ego=0.0,
+                     a_min=A_CRUISE_MIN, a_max=ACCEL_MAX, j_pos_scale=1.0, j_neg_scale=1.0):
+  # Damped velocity-error law (k_p=0.65, k_d=0.25, tau=0.45s) prevents the ~4.5s
+  # limit-cycle cruise oscillation on 0.5s-delayed ESC plants while keeping crisp pulls.
+  raw_target = 0.65 * (v_cruise - v_ego) - 0.25 * a_ego
+  target_accel = smooth_value(raw_target, a_cruise_prev, tau=0.45, dt=dt)
+  if target_accel < a_min:
+    target_accel = a_min
+  elif target_accel > a_max:
+    target_accel = a_max
   j_cruise = _fast_interp(v_ego, J_CRUISE_BP, J_CRUISE_VALS)
-  j_dt = j_cruise * dt
-  lo = (a_cruise_prev if a_cruise_prev < a_target_prev else a_target_prev) - j_dt
-  hi = a_cruise_prev + j_dt
+  lo = (a_cruise_prev if a_cruise_prev < a_target_prev else a_target_prev) - j_cruise * j_neg_scale * dt
+  hi = a_cruise_prev + j_cruise * j_pos_scale * dt
   if target_accel < lo:
     target_accel = lo
   elif target_accel > hi:
@@ -153,16 +192,23 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     output_a_target_mpc = get_accel_from_plan(self.v_desired_trajectory, self.a_desired_trajectory, CONTROL_N_T_IDX,
                                               action_t=self._action_t)
     output_should_stop_mpc = should_stop(v_ego, output_a_target_mpc)
+    pos_accel_scale, a_cruise_max, j_pos_scale, j_neg_scale, comfort_brake_scale, corner_decel_min = get_personality_dynamics(personality)
+    a_cruise_min = corner_decel_min if self.source in _CORNER_SOURCES else A_CRUISE_MIN
+
     model_v2 = sm['modelV2']
     curve_offset = self.curve_speed.update(model_v2, sm['vehicleParameters'].roll)
     model_action = model_v2.action
     output_a_target_e2e = model_action.desiredAcceleration + curve_offset
     output_should_stop_e2e = model_action.shouldStop
 
-    self.a_cruise = get_cruise_accel(v_cruise, v_ego, self.a_cruise, prev_output_a_target, self.dt)
+    self.a_cruise = get_cruise_accel(v_cruise, v_ego, self.a_cruise, prev_output_a_target, self.dt,
+                                     a_ego=CS.aEgo, a_min=a_cruise_min, a_max=a_cruise_max,
+                                     j_pos_scale=j_pos_scale, j_neg_scale=j_neg_scale)
     cruise_should_stop = should_stop(v_ego, self.a_cruise)
 
-    output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, curve_offset)
+    boost_curve_gate = curve_offset if curve_offset != 0.0 else (-1.0 if (self.source in _CORNER_SOURCES and self.a_cruise < -0.1) else 0.0)
+    output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, boost_curve_gate)
+    output_a_target_e2e = shape_e2e_accel(output_a_target_e2e, pos_accel_scale, comfort_brake_scale)
 
     # Select minimum acceleration candidate (matches min() tie-breaking order: mpc -> cruise -> e2e)
     output_a_target = output_a_target_mpc
