@@ -9,6 +9,7 @@
 #include <cerrno>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <string>
 #include <vector>
 
@@ -52,6 +53,7 @@ public:
   void set_camera_exposure(float grey_frac);
   void set_exposure_rect();
   void sendState();
+  void updateExposure();
 
   float get_gain_factor() const {
     return (1 + dc_gain_weight * (camera.sensor->dc_gain_factor-1) / camera.sensor->dc_gain_max_weight);
@@ -238,10 +240,13 @@ void CameraState::sendState() {
     framed.setImage(get_raw_frame_image(&camera.buf));
   }
 
-  set_camera_exposure(calculate_exposure_value(&camera.buf, ae_xywh, 2, camera.cc.stream_type != VISION_STREAM_CABIN ? 2 : 4));
-
-  // Send the message
+  // Send the message immediately before AE/I2C so consumers aren't stalled
   pm->send(camera.cc.publish_name, msg);
+}
+
+void CameraState::updateExposure() {
+  if (!camera.enabled || camera.buf.cur_yuv_buf == nullptr) return;
+  set_camera_exposure(calculate_exposure_value(&camera.buf, ae_xywh, 4, 4));
 }
 
 void camerad_thread() {
@@ -267,43 +272,148 @@ void camerad_thread() {
   LOG("-- Starting devices");
   for (auto &cam : cams) cam->camera.sensors_start();
 
-  // poll events
-  LOG("-- Dequeueing Video events");
-  while (!do_exit) {
-    struct pollfd fds[1] = {{.fd = m.video0_fd, .events = POLLPRI}};
-    int ret = poll(fds, std::size(fds), 1000);
-    if (ret < 0) {
-      if (errno == EINTR || errno == EAGAIN) continue;
-      LOGE("poll failed (%d - %d)", ret, errno);
-      break;
+  // Maximum SOF skew between co-timed (non-staggered) cameras (~14 us typical on hardware;
+  // staggered cabin camera is +25 ms and next frame period is +50 ms).
+  constexpr uint64_t COTIMED_SOF_WINDOW_NS = 5 * 1000000ULL;
+
+  struct ReadyCameraFrame {
+    CameraState *cam;
+    int buf_idx;
+    uint64_t request_id;
+    bool published;
+  };
+
+  auto find_camera = [&](int32_t session_hdl) -> CameraState * {
+    for (auto &c : cams) {
+      if (session_hdl == c->camera.session_handle) {
+        return c.get();
+      }
     }
+    return nullptr;
+  };
 
-    if (!(fds[0].revents & POLLPRI)) continue;
+  std::deque<cam_req_mgr_message> pending_events;
+  auto drain_video_events = [&]() {
+    while (!do_exit) {
+      struct pollfd pfd = {.fd = m.video0_fd, .events = POLLPRI};
+      int r = HANDLE_EINTR(poll(&pfd, 1, 0));
+      if (r <= 0 || !(pfd.revents & POLLPRI)) break;
 
-    struct v4l2_event ev = {0};
-    ret = HANDLE_EINTR(ioctl(fds[0].fd, VIDIOC_DQEVENT, &ev));
-    if (ret == 0) {
+      struct v4l2_event ev = {0};
+      r = HANDLE_EINTR(ioctl(m.video0_fd, VIDIOC_DQEVENT, &ev));
+      if (r != 0) {
+        if (errno != ENOENT && errno != EAGAIN) {
+          LOGE("VIDIOC_DQEVENT failed, errno=%d", errno);
+        }
+        break;
+      }
+
       if (ev.type == V4L_EVENT_CAM_REQ_MGR_EVENT) {
-        struct cam_req_mgr_message *event_data = (struct cam_req_mgr_message *)ev.u.data;
+        struct cam_req_mgr_message event_data;
+        static_assert(sizeof(event_data) <= sizeof(ev.u.data));
+        memcpy(&event_data, ev.u.data, sizeof(event_data));
         if (env_debug_frames) {
-          printf("sess_hdl 0x%6X, link_hdl 0x%6X, frame_id %lu, req_id %lu, timestamp %.2f ms, sof_status %d\n", event_data->session_hdl, event_data->u.frame_msg.link_hdl,
-                 event_data->u.frame_msg.frame_id, event_data->u.frame_msg.request_id, event_data->u.frame_msg.timestamp/1e6, event_data->u.frame_msg.sof_status);
-          do_exit = do_exit || event_data->u.frame_msg.frame_id > (1*20);
+          printf("sess_hdl 0x%6X, link_hdl 0x%6X, frame_id %lu, req_id %lu, timestamp %.2f ms, sof_status %d\n",
+                 event_data.session_hdl, event_data.u.frame_msg.link_hdl,
+                 event_data.u.frame_msg.frame_id, event_data.u.frame_msg.request_id,
+                 event_data.u.frame_msg.timestamp / 1e6, event_data.u.frame_msg.sof_status);
+          do_exit = do_exit || event_data.u.frame_msg.frame_id > (1 * 20);
         }
-
-        for (auto &cam : cams) {
-          if (event_data->session_hdl == cam->camera.session_handle) {
-            if (cam->camera.handle_camera_event(event_data)) {
-              cam->sendState();
-            }
-            break;
-          }
-        }
+        pending_events.push_back(event_data);
       } else {
         LOGE("unhandled event %d\n", ev.type);
       }
-    } else {
-      LOGE("VIDIOC_DQEVENT failed, errno=%d", errno);
+    }
+  };
+
+  std::vector<ReadyCameraFrame> ready_batch;
+  ready_batch.reserve(cams.size());
+  std::vector<CameraState *> attempted_cams;
+  attempted_cams.reserve(cams.size());
+
+  // poll events
+  LOG("-- Dequeueing Video events");
+  while (!do_exit) {
+    if (pending_events.empty()) {
+      struct pollfd fds[1] = {{.fd = m.video0_fd, .events = POLLPRI}};
+      int ret = poll(fds, std::size(fds), 1000);
+      if (ret < 0) {
+        if (errno == EINTR || errno == EAGAIN) continue;
+        LOGE("poll failed (%d - %d)", ret, errno);
+        break;
+      }
+
+      if (!(fds[0].revents & POLLPRI)) continue;
+    }
+
+    drain_video_events();
+    if (pending_events.empty()) continue;
+
+    cam_req_mgr_message first_ev = pending_events.front();
+    pending_events.pop_front();
+
+    CameraState *first_cam = find_camera(first_ev.session_hdl);
+    if (first_cam == nullptr) continue;
+
+    ready_batch.clear();
+    attempted_cams.clear();
+    auto handle_and_publish = [&](CameraState *target_cam, const cam_req_mgr_message &ev_data) {
+      attempted_cams.push_back(target_cam);
+      int buf_idx = 0;
+      uint64_t request_id = 0;
+      bool publish = false;
+      if (target_cam->camera.prepare_camera_event(&ev_data, &buf_idx, &request_id, &publish)) {
+        if (publish) {
+          target_cam->sendState();
+        }
+        ready_batch.push_back({target_cam, buf_idx, request_id, publish});
+      }
+    };
+
+    // Phase 1: Wait for HW sync and immediately publish VIPC + Cap'n Proto state.
+    // For co-timed (non-staggered) road cameras, finish all co-timed partners before
+    // re-enqueuing ISP buffers or running CPU AE + sensor I2C so neither road camera
+    // stalls the other.
+    handle_and_publish(first_cam, first_ev);
+
+    if (!ready_batch.empty() && !first_cam->camera.cc.staggered_sof) {
+      const uint64_t first_ts = first_ev.u.frame_msg.timestamp;
+      while (!do_exit) {
+        drain_video_events();
+        auto match = pending_events.end();
+        CameraState *partner_cam = nullptr;
+        for (auto it = pending_events.begin(); it != pending_events.end(); ++it) {
+          CameraState *candidate = find_camera(it->session_hdl);
+          if (candidate == nullptr || candidate->camera.cc.staggered_sof) continue;
+          if (std::find(attempted_cams.begin(), attempted_cams.end(), candidate) != attempted_cams.end()) continue;
+          const uint64_t ts = it->u.frame_msg.timestamp;
+          const uint64_t dt = (ts > first_ts) ? (ts - first_ts) : (first_ts - ts);
+          if (dt < COTIMED_SOF_WINDOW_NS) {
+            match = it;
+            partner_cam = candidate;
+            break;
+          }
+        }
+        if (match == pending_events.end()) break;
+
+        cam_req_mgr_message partner_ev = *match;
+        pending_events.erase(match);
+        handle_and_publish(partner_cam, partner_ev);
+      }
+    }
+
+    // Phase 2: Release sync fences and re-enqueue next ISP request for every synced slot.
+    // The buffer ring is VIPC_BUFFER_COUNT (18) frames deep (~900 ms), so cur_yuv_buf
+    // remains untouched until Phase 3 AE finishes.
+    for (const auto &frame : ready_batch) {
+      frame.cam->camera.complete_camera_event(frame.buf_idx, frame.request_id);
+    }
+
+    // Phase 3: Run CPU AE histogram + sensor I2C after all co-timed publishes complete.
+    for (const auto &frame : ready_batch) {
+      if (!do_exit && frame.published) {
+        frame.cam->updateExposure();
+      }
     }
   }
 }

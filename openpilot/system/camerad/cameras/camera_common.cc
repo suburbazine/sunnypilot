@@ -1,5 +1,6 @@
 #include "system/camerad/cameras/camera_common.h"
 
+#include <algorithm>
 #include <cassert>
 #include <string>
 
@@ -72,27 +73,39 @@ float calculate_exposure_value(const CameraBuf *b, Rect ae_xywh, int x_skip, int
   int lum_med;
   uint32_t lum_binning[256] = {0};
   const uint8_t *pix_ptr = b->cur_yuv_buf->y;
+  const size_t stride = b->cur_yuv_buf->stride > 0 ? b->cur_yuv_buf->stride : b->out_img_width;
 
-  unsigned int lum_total = 0;
-  for (int y = ae_xywh.y; y < ae_xywh.y + ae_xywh.h; y += y_skip) {
-    for (int x = ae_xywh.x; x < ae_xywh.x + ae_xywh.w; x += x_skip) {
-      uint8_t lum = pix_ptr[(y * b->out_img_width) + x];
-      lum_binning[lum]++;
-      lum_total += 1;
+  const int x_start = std::max(0, ae_xywh.x);
+  const int y_start = std::max(0, ae_xywh.y);
+  const int x_end = std::min(ae_xywh.x + ae_xywh.w, (int)b->out_img_width);
+  const int y_end = std::min(ae_xywh.y + ae_xywh.h, (int)b->out_img_height);
+  if (x_start >= x_end || y_start >= y_end || x_skip <= 0 || y_skip <= 0) {
+    return 0.0f;
+  }
+
+  const unsigned int x_cnt = (unsigned int)((x_end - x_start + x_skip - 1) / x_skip);
+  const unsigned int y_cnt = (unsigned int)((y_end - y_start + y_skip - 1) / y_skip);
+  const unsigned int lum_total = x_cnt * y_cnt;
+
+  for (int y = y_start; y < y_end; y += y_skip) {
+    const uint8_t *row = pix_ptr + (size_t)y * stride;
+    for (int x = x_start; x < x_end; x += x_skip) {
+      lum_binning[row[x]]++;
     }
   }
 
-  // Find mean lumimance value
+  // Find median luminance value
+  const unsigned int lum_half = lum_total / 2;
   unsigned int lum_cur = 0;
   for (lum_med = 255; lum_med >= 0; lum_med--) {
     lum_cur += lum_binning[lum_med];
 
-    if (lum_cur >= lum_total / 2) {
+    if (lum_cur >= lum_half) {
       break;
     }
   }
 
-  return lum_med / 256.0;
+  return lum_med / 256.0f;
 }
 
 int open_v4l_by_name_and_index(const char name[], int index, int flags) {

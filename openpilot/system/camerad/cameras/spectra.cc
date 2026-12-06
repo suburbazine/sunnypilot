@@ -1391,10 +1391,13 @@ void SpectraCamera::camera_close() {
   LOGD("destroyed session %d: %d", cc.camera_num, ret);
 }
 
-bool SpectraCamera::handle_camera_event(const cam_req_mgr_message *event_data) {
+bool SpectraCamera::prepare_camera_event(const cam_req_mgr_message *event_data, int *out_buf_idx, uint64_t *out_request_id, bool *out_publish) {
   /*
-    Handles camera SOF event. Returns true if the frame is valid for publishing.
+    Phase 1 of camera SOF handling: validate, wait for HW frame ready, and populate cur_frame_data.
+    Returns true if HW sync succeeded and the caller must invoke complete_camera_event(buf_idx, request_id).
+    Sets *out_publish = true if the frame is synced and ready to publish.
   */
+  *out_publish = false;
 
   uint64_t request_id = event_data->u.frame_msg.request_id;  // ID from the camera request manager
   uint64_t ife_frame_id = event_data->u.frame_msg.frame_id;  // kernel counter incremented on each IFE SOF event
@@ -1432,10 +1435,29 @@ bool SpectraCamera::handle_camera_event(const cam_req_mgr_message *event_data) {
   }
 
   int buf_idx = request_id % ife_buf_depth;
-  bool ret = processFrame(buf_idx, request_id, ife_frame_id, timestamp);
+  *out_buf_idx = buf_idx;
+  *out_request_id = request_id;
+  *out_publish = processFrame(buf_idx, request_id, ife_frame_id, timestamp);
+  return true;
+}
+
+void SpectraCamera::complete_camera_event(int buf_idx, uint64_t request_id) {
   destroySyncObjectAt(buf_idx);
   enqueue_frame(request_id + ife_buf_depth);  // request next frame for this slot
-  return ret;
+}
+
+bool SpectraCamera::handle_camera_event(const cam_req_mgr_message *event_data) {
+  /*
+    Handles camera SOF event. Returns true if the frame is valid for publishing.
+  */
+  int buf_idx = 0;
+  uint64_t request_id = 0;
+  bool publish = false;
+  if (!prepare_camera_event(event_data, &buf_idx, &request_id, &publish)) {
+    return false;
+  }
+  complete_camera_event(buf_idx, request_id);
+  return publish;
 }
 
 bool SpectraCamera::validateEvent(uint64_t request_id, uint64_t ife_frame_id) {

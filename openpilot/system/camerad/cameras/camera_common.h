@@ -27,10 +27,10 @@ public:
   VisionIpcServer *vipc_server;
   VisionStreamType stream_type;
 
-  int cur_buf_idx;
-  FrameMetadata cur_frame_data;
-  VisionBuf *cur_yuv_buf;
-  VisionBuf *cur_camera_buf;
+  int cur_buf_idx = 0;
+  FrameMetadata cur_frame_data = {};
+  VisionBuf *cur_yuv_buf = nullptr;
+  VisionBuf *cur_camera_buf = nullptr;
   std::unique_ptr<VisionBuf[]> camera_bufs_raw;
   uint32_t out_img_width, out_img_height;
 

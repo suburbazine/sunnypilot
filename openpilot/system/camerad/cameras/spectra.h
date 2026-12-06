@@ -138,6 +138,8 @@ public:
 
   void camera_open(VisionIpcServer *v);
   bool handle_camera_event(const cam_req_mgr_message *event_data);
+  bool prepare_camera_event(const cam_req_mgr_message *event_data, int *out_buf_idx, uint64_t *out_request_id, bool *out_publish);
+  void complete_camera_event(int buf_idx, uint64_t request_id);
   void camera_close();
   void camera_map_bufs();
   void config_bps(int idx, int request_id);
