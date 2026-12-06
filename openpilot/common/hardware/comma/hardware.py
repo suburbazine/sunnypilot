@@ -18,9 +18,63 @@ from openpilot.common.hardware.comma.pins import GPIO
 from openpilot.common.hardware.comma.amplifier import Amplifier
 
 MODEM_STATE_PATH = "/dev/shm/modem"
+DISPLAY_KTHREAD_PREFIXES = ("crtc_commit:", "crtc_event:", "rot_commitq_", "rot_doneq_", "rot_fenceq_")
+UFS_HIBERN8_DELAY_PATH = "/sys/devices/platform/soc/1d84000.ufshc/hibern8_on_idle_delay_ms"
+UFS_CLKGATE_PERF_PATH = "/sys/devices/platform/soc/1d84000.ufshc/clkgate_delay_ms_perf"
+FSTRIM_STAMP_PATH = "/dev/shm/last_data_fstrim"
 
 NetworkType = log.DeviceState.NetworkType
 NetworkStrength = log.DeviceState.NetworkStrength
+
+
+def _write_if_exists(val: str, path: str) -> bool:
+  if not os.path.exists(path):
+    return False
+  sudo_write(val, path)
+  return True
+
+
+def _find_kthread_pids(prefixes: tuple[str, ...], proc_root: str = "/proc") -> list[int]:
+  pids: list[int] = []
+  try:
+    entries = os.listdir(proc_root)
+  except OSError:
+    return pids
+  for entry in entries:
+    if not entry.isdigit():
+      continue
+    try:
+      with open(os.path.join(proc_root, entry, "comm")) as f:
+        comm = f.read().strip()
+      if comm.startswith(prefixes):
+        pids.append(int(entry))
+    except OSError:
+      continue
+  return pids
+
+
+def affine_kthreads(cpuset: str, prefixes: tuple[str, ...]) -> list[int]:
+  pids = _find_kthread_pids(prefixes)
+  if not pids:
+    return []
+  cmd = ["sudo", "sh", "-c", 'c="$1"; shift; for p in "$@"; do taskset -pc "$c" "$p" >/dev/null 2>&1 || true; done', "_", cpuset]
+  cmd.extend(str(p) for p in pids)
+  subprocess.run(cmd, check=False)
+  return pids
+
+
+def _maybe_fstrim_data(stamp_path: str = FSTRIM_STAMP_PATH, min_interval_s: float = 86400.0) -> bool:
+  now = time.time()
+  try:
+    if os.path.exists(stamp_path) and (now - os.path.getmtime(stamp_path)) < min_interval_s:
+      return False
+    Path(stamp_path).touch()
+  except OSError:
+    pass
+  if os.path.exists("/usr/sbin/fstrim"):
+    subprocess.Popen(["sudo", "/usr/sbin/fstrim", "/data"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return True
+  return False
 
 
 def affine_irq(val, action):
@@ -328,6 +382,10 @@ class HardwareComma(HardwareBase):
 
     # *** CPU config ***
 
+    # move display/rotator RT kthreads off core 5 cleanly before hotplugging big cores offline
+    if powersave_enabled:
+      affine_kthreads("0-3", DISPLAY_KTHREAD_PREFIXES)
+
     # offline big cluster
     for i in range(4, 8):
       val = '0' if powersave_enabled else '1'
@@ -342,7 +400,7 @@ class HardwareComma(HardwareBase):
         # cap max core freq to 1689 Mhz
         sudo_write('1689600', f'/sys/devices/system/cpu/cpufreq/policy{n}/scaling_max_freq')
 
-    # *** IRQ config ***
+    # *** IRQ & RT kthread config ***
 
     # GPU, modeld core
     affine_irq(7, "kgsl-3d0")
@@ -351,6 +409,16 @@ class HardwareComma(HardwareBase):
     camera_irqs = ("a5", "cci", "cpas_camnoc", "cpas-cdm", "csid", "ife", "csid-lite", "ife-lite")
     for n in camera_irqs:
       affine_irq(6, n)
+
+    # display + rotator core (re-affined after cpu5 comes back online; prevents crtc_commit FIFO-16 from preempting core 4)
+    if not powersave_enabled:
+      affine_irq(5, "fts_ts")
+      affine_irq(5, "msm_drm")
+      affine_kthreads("5", DISPLAY_KTHREAD_PREFIXES)
+      _write_if_exists("50", UFS_HIBERN8_DELAY_PATH)
+    else:
+      _write_if_exists("1", UFS_HIBERN8_DELAY_PATH)
+      _maybe_fstrim_data()
 
   def get_gpu_usage_percent(self):
     try:
@@ -381,6 +449,8 @@ class HardwareComma(HardwareBase):
     # https://github.com/commaai/agnos-kernel-sdm845/blob/master/arch/arm64/boot/dts/qcom/sdm845-gpu.dtsi#L216
     affine_irq(5, "fts_ts")    # touch
     affine_irq(5, "msm_drm")   # display
+    if not Path("/sys/devices/system/cpu/cpu5/online").exists() or Path("/sys/devices/system/cpu/cpu5/online").read_text().strip() == "1":
+      affine_kthreads("5", DISPLAY_KTHREAD_PREFIXES)
     sudo_write("1", "/sys/class/kgsl/kgsl-3d0/min_pwrlevel")
     sudo_write("1", "/sys/class/kgsl/kgsl-3d0/max_pwrlevel")
     sudo_write("1", "/sys/class/kgsl/kgsl-3d0/force_bus_on")
@@ -390,6 +460,21 @@ class HardwareComma(HardwareBase):
     sudo_write("performance", "/sys/class/kgsl/kgsl-3d0/devfreq/governor")
     sudo_write("710", "/sys/class/kgsl/kgsl-3d0/max_clock_mhz")
     sudo_write("1", "/sys/class/kgsl/kgsl-3d0/preemption")
+
+    # *** UFS storage, ext4 /data & VM writeback config ***
+    # Keep CFQ (preserves AGNOS ionice idle vs best-effort isolation) but tune for UFS flash NCQ
+    subprocess.run(["sudo", "mount", "-o", "remount,nodiscard", "/data"], check=False)
+    _write_if_exists("100", UFS_CLKGATE_PERF_PATH)
+    _write_if_exists("32", "/sys/block/sda/queue/iosched/quantum")
+    _write_if_exists("50", "/sys/block/sda/queue/iosched/fifo_expire_sync")
+    _write_if_exists("125", "/sys/block/sda/queue/iosched/fifo_expire_async")
+    _write_if_exists("100000", "/sys/block/sda/queue/iosched/target_latency_us")
+    _write_if_exists("16777216", "/proc/sys/vm/dirty_background_bytes")
+    _write_if_exists("67108864", "/proc/sys/vm/dirty_bytes")
+    _write_if_exists("200", "/proc/sys/vm/dirty_writeback_centisecs")
+    _write_if_exists("0", "/proc/sys/vm/swappiness")
+    _write_if_exists("50", "/proc/sys/vm/vfs_cache_pressure")
+    _write_if_exists("32768", "/proc/sys/vm/min_free_kbytes")
 
     # setup governors
     sudo_write("performance", "/sys/class/devfreq/soc:qcom,cpubw/governor")
