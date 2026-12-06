@@ -7,10 +7,10 @@ See the LICENSE.md file in the root directory for more details.
 """
 
 from collections.abc import Callable
-from functools import partial
 import gc
 import os
 os.environ['GMMU'] = '0'
+os.environ.setdefault('QCOM_PRIORITY', '1')
 from tinygrad.device import Device
 import numpy as np
 import threading
@@ -31,21 +31,23 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.common.params import Params
 from openpilot.common.hardware.usb import cable_connected
 from openpilot.common.filter_simple import FirstOrderFilter
-from openpilot.common.realtime import config_realtime_process, DT_MDL
+from openpilot.common.realtime import config_realtime_process, drop_realtime, set_core_affinity, DT_MDL
 from openpilot.common.transformations.camera import DEVICE_CAMERAS
 from openpilot.common.transformations.model import get_warp_matrix
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, smooth_value
 from openpilot.selfdrive.modeld.modeld import ChestnutGpuState
 
-from openpilot.sunnypilot.modeld_v2.fill_model_msg import fill_model_msg, fill_pose_msg, PublishState, get_curvature_from_output
+from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
+from openpilot.sunnypilot.modeld_v2.fill_model_msg import (
+  fill_driving_model_data, fill_model_v2_msg, fill_pose_msg, PublishState, get_curvature_from_output,
+)
 from openpilot.sunnypilot.modeld_v2.parse_model_outputs import Parser
 from openpilot.sunnypilot.modeld_v2.blendful import Blendful
 from openpilot.sunnypilot.modeld_v2.constants import ModelConstants, Plan
 from openpilot.sunnypilot.modeld_v2.meta_helper import load_meta_constants
 from openpilot.sunnypilot.modeld_v2.camera_offset_helper import CameraOffsetHelper
 from openpilot.sunnypilot.modeld_v2.light_frame import get_light_warp_matrix
-from openpilot.sunnypilot.livedelay.helpers import get_lat_delay
 from openpilot.sunnypilot.modeld_v2.modeld_base import ModelStateBase
 from openpilot.sunnypilot.modeld_v2.helpers import load_model
 from openpilot.sunnypilot.modeld_v2.frame_fusion import fused_with_warp
@@ -55,6 +57,31 @@ from openpilot.sunnypilot.selfdrive.controls.lib.relc import RoadEdgeLaneChangeC
 
 PROCESS_NAME = "openpilot.selfdrive.modeld.modeld_tinygrad"
 BIG_MODEL_TIMEOUT = 60
+
+_DESIRE_NONE = log.Desire.none
+_LANE_CHANGE_OFF = log.LaneChangeState.off
+_DESIRE_LANE_CHANGE_LEFT = int(log.Desire.laneChangeLeft)
+_DESIRE_LANE_CHANGE_RIGHT = int(log.Desire.laneChangeRight)
+
+
+class _ModeldParamsState:
+  __slots__ = ("lagd_toggle", "lagd_value_cache", "planplus_control", "blendful_enabled")
+
+  def __init__(self, params: Params, camera_offset_helper: CameraOffsetHelper):
+    self.lagd_toggle: bool = False
+    self.lagd_value_cache: float = 0.0
+    self.planplus_control: float = 1.0
+    self.blendful_enabled: bool = False
+    self.refresh(params, camera_offset_helper)
+
+  def refresh(self, params: Params, camera_offset_helper: CameraOffsetHelper) -> None:
+    lagd_toggle = params.get_bool("LagdToggle")
+    if not lagd_toggle:
+      self.lagd_value_cache = float(params.get("LagdValueCache", return_default=True))
+    self.lagd_toggle = lagd_toggle
+    self.planplus_control = params.get("PlanplusControl", return_default=True)
+    camera_offset_helper.load_offset(params)
+    self.blendful_enabled = params.get_bool("Blendful")
 
 
 def _pkl_exists(path):
@@ -141,13 +168,32 @@ class ModelState(ModelStateBase):
       self.constants = ModelConstants()
 
     self.parser = Parser()
-    self.prev_desire = np.zeros(self.constants.DESIRE_LEN, dtype=np.float32)
+    self._desire_len = self.constants.DESIRE_LEN
+    self.prev_desire = np.zeros(self._desire_len, dtype=np.float32)
+    self._prev_desire_idx = 0
+    self._desire_pulse_idx = 0
+    self._desire_dst = self.numpy_inputs[self._desire_key].ravel() if self._desire_key in self.numpy_inputs else None
+    self._prev_feat_dst = self.numpy_inputs['prev_feat'].ravel() if 'prev_feat' in self.numpy_inputs else None
+    self._has_hidden_state = self._prev_feat_dst is not None and 'hidden_state' in self.vision_output_slices
+    self._scalar_input_keys = tuple(k for k in ('traffic_convention', 'lateral_control_params', 'action_t', 'speed_limit') if k in self.numpy_inputs)
+    self._has_light_tfm = 'light_tfm' in self.numpy_inputs
+    self._has_prev_desired_curv = 'prev_desired_curv' in self.numpy_inputs
+    self._off_policy_pop_keys: list[tuple[str, ...]] = []
+    for i, pk in enumerate(self._policy_keys):
+      if 'off' in pk and self._has_on_policy:
+        pop_keys = tuple(key for key in ('plan', 'planplus', 'action')
+                         if any(key in self._policy_slices_list[j] for j, k in enumerate(self._policy_keys) if 'on' in k.lower()))
+        self._off_policy_pop_keys.append(pop_keys)
+      else:
+        self._off_policy_pop_keys.append(())
 
   def warmup(self) -> None:
     dummy_frames, transforms, dummy_inputs = self.adapter.get_dummy_inputs()
     self.run(dummy_frames, transforms, dummy_inputs)
     self.adapter.reset_warmup_buffers()
     self.prev_desire[:] = 0
+    self._prev_desire_idx = 0
+    self._desire_pulse_idx = 0
 
   @property
   def mlsim(self) -> bool:
@@ -163,28 +209,50 @@ class ModelState(ModelStateBase):
 
   def run(self, bufs: dict[str, VisionBuf], transforms: dict[str, np.ndarray],
           inputs: dict[str, np.ndarray],
-          after_enqueue: Callable[[], None] | None = None) -> dict[str, np.ndarray] | None:
+          after_enqueue: Callable[[], None] | None = None,
+          desire_idx: int | None = None) -> dict[str, np.ndarray] | None:
     self.adapter.copy_frames(bufs)
 
-    desire_key = self.desire_key
-    inputs[desire_key][0] = 0
-    (self.numpy_inputs[desire_key].flat if self.adapter.is_native else self.numpy_inputs[desire_key])[:] = \
-      np.where(inputs[desire_key] - self.prev_desire > .99, inputs[desire_key], 0)
-    self.prev_desire[:] = inputs[desire_key]
+    desire_dst = self._desire_dst
+    if desire_idx is not None:
+      if self._desire_pulse_idx:
+        desire_dst[self._desire_pulse_idx] = 0.0
+        self._desire_pulse_idx = 0
+      d = desire_idx if 0 < desire_idx < self._desire_len else 0
+      if d != self._prev_desire_idx:
+        if self._prev_desire_idx:
+          self.prev_desire[self._prev_desire_idx] = 0.0
+        if d:
+          desire_dst[d] = 1.0
+          self._desire_pulse_idx = d
+          self.prev_desire[d] = 1.0
+        self._prev_desire_idx = d
+    else:
+      desire_in = inputs[self._desire_key]
+      desire_in[0] = 0
+      desire_dst[:] = np.where(desire_in - self.prev_desire > .99, desire_in, 0).ravel()
+      self.prev_desire[:] = desire_in.ravel()
+      self._prev_desire_idx = 0
+      self._desire_pulse_idx = 0
 
-    for key in ('traffic_convention', 'lateral_control_params', 'action_t', 'speed_limit'):
-      if key in self.numpy_inputs and key in inputs:
+    for key in self._scalar_input_keys:
+      if key in inputs:
         self.numpy_inputs[key][:] = inputs[key]
 
     if self.adapter.is_native:
+      tfm_dst = self.numpy_inputs['tfm']
       for i, key in enumerate(self._vision_input_names):
         if key in transforms:
-          self.numpy_inputs['tfm'][i] = transforms[key].reshape(3, 3)
-      if 'light_tfm' in self.numpy_inputs and 'light' in transforms:
-        self.numpy_inputs['light_tfm'][0] = transforms['light'].reshape(3, 3)
+          t = transforms[key]
+          tfm_dst[i] = t if t.shape == (3, 3) else t.reshape(3, 3)
+      if self._has_light_tfm and 'light' in transforms:
+        lt = transforms['light']
+        self.numpy_inputs['light_tfm'][0] = lt if lt.shape == (3, 3) else lt.reshape(3, 3)
     else:
-      self.numpy_inputs['tfm'][:, :] = transforms[self._road_key].reshape(3, 3)
-      self.numpy_inputs['big_tfm'][:, :] = transforms[self._wide_key].reshape(3, 3)
+      tr = transforms[self._road_key]
+      tw = transforms[self._wide_key]
+      self.numpy_inputs['tfm'][:, :] = tr if tr.shape == (3, 3) else tr.reshape(3, 3)
+      self.numpy_inputs['big_tfm'][:, :] = tw if tw.shape == (3, 3) else tw.reshape(3, 3)
 
     raw_outputs = self.adapter.run()
     if self.chestnut and (err := Device[self.DEV].error_state.host.view(fmt='q')[0]):
@@ -194,38 +262,34 @@ class ModelState(ModelStateBase):
       after_enqueue()
 
     if self._combined_model_type == 'supercombo':
-      model_output = raw_outputs.numpy().flatten()
+      model_output = raw_outputs.numpy().ravel()
       if self.chestnut and not np.all(np.isfinite(model_output)):
         raise RuntimeError("model output not finite")
       sliced = {k: model_output[np.newaxis, v] for k, v in self.vision_output_slices.items()}
       outputs = self.parser.parse_outputs(sliced)
-      if 'prev_feat' in self.numpy_inputs and 'hidden_state' in self.vision_output_slices:
-        (self.numpy_inputs['prev_feat'].flat if self.adapter.is_native else self.numpy_inputs['prev_feat'])[:] = \
-          model_output[self.vision_output_slices['hidden_state']]
+      if self._has_hidden_state:
+        self._prev_feat_dst[:] = model_output[self.vision_output_slices['hidden_state']]
     else:
-      vision_output = raw_outputs[0].numpy().flatten()
+      vision_output = raw_outputs[0].numpy().ravel()
       vision_sliced = {k: vision_output[np.newaxis, v] for k, v in self.vision_output_slices.items()}
       outputs = self.parser.parse_vision_outputs(vision_sliced)
 
-      if 'prev_feat' in self.numpy_inputs and 'hidden_state' in self.vision_output_slices:
-        (self.numpy_inputs['prev_feat'].flat if self.adapter.is_native else self.numpy_inputs['prev_feat'])[:] = \
-          vision_output[self.vision_output_slices['hidden_state']]
+      if self._has_hidden_state:
+        self._prev_feat_dst[:] = vision_output[self.vision_output_slices['hidden_state']]
 
       for i, policy_slices in enumerate(self._policy_slices_list):
-        policy_output = raw_outputs[i + 1].numpy().flatten()
+        policy_output = raw_outputs[i + 1].numpy().ravel()
         policy_sliced = {k: policy_output[np.newaxis, v] for k, v in policy_slices.items()}
         parsed = self.parser.parse_policy_outputs(policy_sliced)
-        if 'off' in self._policy_keys[i] and self._has_on_policy:
-          for key in ('plan', 'planplus', 'action'):
-            if any(key in self._policy_slices_list[j] for j, k in enumerate(self._policy_keys) if 'on' in k.lower()):
-              parsed.pop(key, None)
+        for key in self._off_policy_pop_keys[i]:
+          parsed.pop(key, None)
 
         outputs.update(parsed)
 
       if 'planplus' in outputs and 'plan' in outputs:
         outputs['plan'] = outputs['plan'] + outputs['planplus']
 
-    if 'desired_curvature' in outputs and 'prev_desired_curv' in self.numpy_inputs:
+    if self._has_prev_desired_curv and 'desired_curvature' in outputs:
       buf = self.numpy_inputs['prev_desired_curv']
       buf[0, :-1] = buf[0, 1:]
       buf[0, -1, :] = outputs['desired_curvature'][0, :] if not self.mlsim else 0
@@ -234,7 +298,8 @@ class ModelState(ModelStateBase):
 
   def get_action_from_model(self, model_output: dict[str, np.ndarray], prev_action: log.ModelDataV2.Action,
                             lat_action_t: float, long_action_t: float, v_ego: float,
-                            blendful: Callable[[float], float] | None = None) -> log.ModelDataV2.Action:
+                            blendful: Blendful | Callable[[float], float] | None = None,
+                            blendful_active: bool = False, blendful_enabled: bool = False) -> log.ModelDataV2.Action:
     if 'action' not in model_output:
       plan = model_output['plan'][0]
       desired_accel = get_accel_from_plan(plan[:, Plan.VELOCITY][:, 0], plan[:, Plan.ACCELERATION][:, 0], self.constants.T_IDXS,
@@ -247,7 +312,10 @@ class ModelState(ModelStateBase):
       desired_accel = model_output['action'][0, 1]
       desired_curvature = model_output['action'][0, 0] / (max(2.5, v_ego))**2
     if blendful is not None:
-      desired_curvature += blendful(desired_curvature)
+      if isinstance(blendful, Blendful):
+        desired_curvature += blendful.update(model_output, v_ego, blendful_active, desired_curvature, enabled=blendful_enabled)
+      else:
+        desired_curvature += blendful(desired_curvature)
 
     stop = v_ego < 0.3 and desired_accel < 0.1
     desired_accel = smooth_value(desired_accel, prev_action.desiredAcceleration, self.LONG_SMOOTH_SECONDS)
@@ -381,164 +449,242 @@ def main(demo=False):
   meta_constants = load_meta_constants()
   RELC = RoadEdgeLaneChangeController()
   blendful = Blendful()
-  blendful_enabled = False
 
-  while True:
-    # Keep receiving frames until we are at least 1 frame ahead of previous extra frame
-    while meta_main.timestamp_sof < meta_extra.timestamp_sof + 25000000:
-      buf_main = vipc_client_main.recv()
-      meta_main = FrameMeta(vipc_client_main)
-      if buf_main is None:
-        break
+  # Initial synchronous read before starting background daemon thread off RT Core 7
+  DH.lane_turn_controller.read_params()
+  params_state = _ModeldParamsState(params, camera_offset_helper)
+  RELC._params_thread_started = True
+  DH.alc._params_thread_started = True
+  DH.lane_turn_controller._params_thread_started = True
+  params_stop = threading.Event()
 
-    if buf_main is None:
-      cloudlog.debug("vipc_client_main no frame")
-      continue
+  def _params_worker() -> None:
+    try:
+      drop_realtime()
+      set_core_affinity([0, 1, 2, 3])
+    except OSError:
+      pass
+    bg_params = Params()
+    while not params_stop.wait(PARAMS_UPDATE_PERIOD):
+      try:
+        params_state.refresh(bg_params, camera_offset_helper)
+        RELC.read_params()
+        DH.alc.read_params()
+        DH.lane_turn_controller.read_params()
+      except Exception:
+        cloudlog.exception("modeld params refresh failed")
 
-    if use_extra_client:
-      # Keep receiving extra frames until frame id matches main camera
-      while True:
-        buf_extra = vipc_client_extra.recv()
-        meta_extra = FrameMeta(vipc_client_extra)
-        if buf_extra is None or meta_main.timestamp_sof < meta_extra.timestamp_sof + 25000000:
+  params_thread = threading.Thread(target=_params_worker, daemon=True)
+  params_thread.start()
+
+  # Preallocated tiny input arrays & reusable pure-scalar modelDataV2SP builder
+  traffic_convention = np.zeros(2, dtype=np.float32)
+  lateral_control_params = np.zeros(2, dtype=np.float32)
+  action_t = np.zeros(2, dtype=np.float32)
+  speed_limit = np.zeros(1, dtype=np.float32)
+  inputs: dict[str, np.ndarray] = {'traffic_convention': traffic_convention}
+  bufs: dict[str, VisionBuf] = {}
+  transforms: dict[str, np.ndarray] = {'light': model_transform_light}
+
+  def _bind_model_inputs(m: ModelState) -> tuple[bool, bool, bool]:
+    inputs.clear()
+    inputs['traffic_convention'] = traffic_convention
+    has_lat_ctrl = 'lateral_control_params' in m.numpy_inputs
+    has_action_t = 'action_t' in m.numpy_inputs
+    has_speed_limit = 'speed_limit' in m.numpy_inputs
+    if has_lat_ctrl:
+      inputs['lateral_control_params'] = lateral_control_params
+    if has_action_t:
+      inputs['action_t'] = action_t
+    if has_speed_limit:
+      inputs['speed_limit'] = speed_limit
+    bufs.clear()
+    transforms.clear()
+    transforms['light'] = model_transform_light
+    return has_lat_ctrl, has_action_t, has_speed_limit
+
+  has_lat_ctrl, has_action_t, _ = _bind_model_inputs(model)
+  mdv2sp_send = messaging.new_message('modelDataV2SP')
+  mdv2sp = mdv2sp_send.modelDataV2SP
+  mdv2sp_clear_write = getattr(mdv2sp_send, 'clear_write_flag', None)
+
+  last_lat_delay_frame = -1
+  cached_stock_lat_delay = 0.0
+  frame_delay = DT_MDL # compensate for time passed since the frame was captured: current_time - timestamp_eof is 50ms on average
+  action_delay = DT_MDL / 2 # middle of the interval between model output (current state) and next frame (expected state)
+  long_action_t = long_delay + frame_delay + action_delay
+  chestnut_send_period = round(model.constants.MODEL_FREQ / SERVICE_LIST['chestnutGpuState'].frequency)
+
+  try:
+    while True:
+      # Keep receiving frames until we are at least 1 frame ahead of previous extra frame
+      while meta_main.timestamp_sof < meta_extra.timestamp_sof + 25000000:
+        buf_main = vipc_client_main.recv()
+        meta_main = FrameMeta(vipc_client_main)
+        if buf_main is None:
           break
 
-      if buf_extra is None:
-        cloudlog.debug("vipc_client_extra no frame")
+      if buf_main is None:
+        cloudlog.debug("vipc_client_main no frame")
         continue
 
-      if abs(meta_main.timestamp_sof - meta_extra.timestamp_sof) > 10000000:
-        cloudlog.error(f"frames out of sync! main: {meta_main.frame_id} ({meta_main.timestamp_sof / 1e9:.5f}),\
-                       extra: {meta_extra.frame_id} ({meta_extra.timestamp_sof / 1e9:.5f})")
+      if use_extra_client:
+        # Keep receiving extra frames until frame id matches main camera
+        while True:
+          buf_extra = vipc_client_extra.recv()
+          meta_extra = FrameMeta(vipc_client_extra)
+          if buf_extra is None or meta_main.timestamp_sof < meta_extra.timestamp_sof + 25000000:
+            break
 
-    else:
-      # Use single camera
-      buf_extra = buf_main
-      meta_extra = meta_main
+        if buf_extra is None:
+          cloudlog.debug("vipc_client_extra no frame")
+          continue
 
-    sm.update(0)
-    desire = DH.desire
-    is_rhd = sm["driverMonitoringState"].isRHD
-    frame_id = sm["narrowRoadCameraState"].frameId
-    v_ego = max(sm["carState"].vEgo, 0.)
-    if sm.frame % 60 == 0:
-      model.lat_delay = get_lat_delay(params, sm["lateralDelay"].lateralDelay)
-      model.PLANPLUS_CONTROL = params.get("PlanplusControl", return_default=True)
-      camera_offset_helper.load_offset(params)
-      blendful_enabled = params.get_bool("Blendful")
-    lat_delay = model.lat_delay + model.LAT_SMOOTH_SECONDS
-    if sm.updated["extrinsicsCalibration"] and sm.seen['narrowRoadCameraState'] and sm.seen['deviceState']:
-      device_from_calib_euler = np.array(sm["extrinsicsCalibration"].rpyCalib, dtype=np.float32)
-      dc = DEVICE_CAMERAS[(str(sm['deviceState'].deviceType), str(sm['narrowRoadCameraState'].sensor))]
-      main_intrinsics = dc.wide_road.intrinsics if main_wide_camera else dc.narrow_road.intrinsics
-      model_transform_main = get_warp_matrix(device_from_calib_euler, main_intrinsics, False).astype(np.float32)
-      model_transform_extra = get_warp_matrix(device_from_calib_euler, dc.wide_road.intrinsics, True).astype(np.float32)
-      model_transform_main, model_transform_extra = camera_offset_helper.update(model_transform_main, model_transform_extra, sm, main_wide_camera)
-      model_transform_light = get_light_warp_matrix(device_from_calib_euler, main_intrinsics)
-      live_calib_seen = True
+        if abs(meta_main.timestamp_sof - meta_extra.timestamp_sof) > 10000000:
+          cloudlog.error(f"frames out of sync! main: {meta_main.frame_id} ({meta_main.timestamp_sof / 1e9:.5f}),\
+                         extra: {meta_extra.frame_id} ({meta_extra.timestamp_sof / 1e9:.5f})")
 
-    traffic_convention = np.zeros(2)
-    traffic_convention[int(is_rhd)] = 1
+      else:
+        # Use single camera
+        buf_extra = buf_main
+        meta_extra = meta_main
 
-    vec_desire = np.zeros(model.constants.DESIRE_LEN, dtype=np.float32)
-    if desire >= 0 and desire < model.constants.DESIRE_LEN:
-      vec_desire[desire] = 1
+      sm.update(0)
+      desire = DH.desire
+      is_rhd = sm["driverMonitoringState"].isRHD
+      frame_id = sm["narrowRoadCameraState"].frameId
+      v_ego = max(sm["carState"].vEgo, 0.)
+      if params_state.lagd_toggle:
+        rf = sm.recv_frame["lateralDelay"]
+        if sm.updated["lateralDelay"] or rf != last_lat_delay_frame:
+          last_lat_delay_frame = rf
+          cached_stock_lat_delay = sm["lateralDelay"].lateralDelay
+        model.lat_delay = cached_stock_lat_delay
+      else:
+        model.lat_delay = params_state.lagd_value_cache
+      model.PLANPLUS_CONTROL = params_state.planplus_control
+      blendful_enabled = params_state.blendful_enabled
+      lat_delay = model.lat_delay + model.LAT_SMOOTH_SECONDS
+      if sm.updated["extrinsicsCalibration"] and sm.seen['narrowRoadCameraState'] and sm.seen['deviceState']:
+        device_from_calib_euler = np.array(sm["extrinsicsCalibration"].rpyCalib, dtype=np.float32)
+        dc = DEVICE_CAMERAS[(str(sm['deviceState'].deviceType), str(sm['narrowRoadCameraState'].sensor))]
+        main_intrinsics = dc.wide_road.intrinsics if main_wide_camera else dc.narrow_road.intrinsics
+        model_transform_main = get_warp_matrix(device_from_calib_euler, main_intrinsics, False).astype(np.float32)
+        model_transform_extra = get_warp_matrix(device_from_calib_euler, dc.wide_road.intrinsics, True).astype(np.float32)
+        model_transform_main, model_transform_extra = camera_offset_helper.update(model_transform_main, model_transform_extra, sm, main_wide_camera)
+        model_transform_light = get_light_warp_matrix(device_from_calib_euler, main_intrinsics)
+        transforms['light'] = model_transform_light
+        live_calib_seen = True
 
-    # tracked dropped frames
-    vipc_dropped_frames = max(0, meta_main.frame_id - last_vipc_frame_id - 1)
-    frames_dropped = frame_dropped_filter.update(min(vipc_dropped_frames, 10))
-    if run_count < 10: # let frame drops warm up
-      frame_dropped_filter.x = 0.
-      frames_dropped = 0.
-    run_count = run_count + 1
+      if is_rhd:
+        traffic_convention[0] = 0.0
+        traffic_convention[1] = 1.0
+      else:
+        traffic_convention[0] = 1.0
+        traffic_convention[1] = 0.0
 
-    frame_drop_ratio = frames_dropped / (1 + frames_dropped)
+      # tracked dropped frames
+      vipc_dropped_frames = max(0, meta_main.frame_id - last_vipc_frame_id - 1)
+      frames_dropped = frame_dropped_filter.update(min(vipc_dropped_frames, 10))
+      if run_count < 10: # let frame drops warm up
+        frame_dropped_filter.x = 0.
+        frames_dropped = 0.
+      run_count = run_count + 1
 
-    bufs = {name: buf_extra if 'big' in name else buf_main for name in model.vision_input_names}
-    transforms = {name: model_transform_extra if 'big' in name else model_transform_main for name in model.vision_input_names}
-    transforms['light'] = model_transform_light
+      frame_drop_ratio = frames_dropped / (1 + frames_dropped)
 
-    frame_delay = DT_MDL # compensate for time passed since the frame was captured: current_time - timestamp_eof is 50ms on average
-    action_delay = DT_MDL / 2 # middle of the interval between model output (current state) and next frame (expected state)
-    lat_action_t = lat_delay + frame_delay + action_delay
-    long_action_t = long_delay + frame_delay + action_delay
+      for name in model.vision_input_names:
+        if 'big' in name:
+          bufs[name] = buf_extra
+          transforms[name] = model_transform_extra
+        else:
+          bufs[name] = buf_main
+          transforms[name] = model_transform_main
 
-    inputs:dict[str, np.ndarray] = {
-      model.desire_key: vec_desire,
-      'traffic_convention': traffic_convention,
-    }
+      lat_action_t = lat_delay + frame_delay + action_delay
+      if has_lat_ctrl:
+        lateral_control_params[0] = v_ego
+        lateral_control_params[1] = lat_delay
+      if has_action_t:
+        action_t[0] = lat_action_t
+        action_t[1] = long_action_t
 
-    if 'lateral_control_params' in model.numpy_inputs:
-      inputs['lateral_control_params'] = np.array([v_ego, lat_delay], dtype=np.float32)
+      mt1 = time.perf_counter()
+      try:
+        send_chestnut = (chestnut_state is not None and run_count % chestnut_send_period == 0)
+        model_output = model.run(bufs, transforms, inputs, chestnut_state.send if send_chestnut else None, desire_idx=int(desire))
+      except Exception:
+        if not model.chestnut:
+          raise
+        cloudlog.exception("big model failed, fall back to small")
+        params.put_bool("ChestnutActive", False)
+        assert small_model is not None
+        model = small_model
+        has_lat_ctrl, has_action_t, _ = _bind_model_inputs(model)
+        chestnut_send_period = round(model.constants.MODEL_FREQ / SERVICE_LIST['chestnutGpuState'].frequency)
+        if chestnut_state is not None:
+          chestnut_state.big = False
+        run_count = 0
+        model_output = None
+      mt2 = time.perf_counter()
+      model_execution_time = mt2 - mt1
 
-    if 'action_t' in model.numpy_inputs:
-      inputs['action_t'] = np.array([lat_action_t, long_action_t], dtype=np.float32)
+      if model_output is not None:
+        lat_active = sm['carControl'].latActive
+        if not lat_active:
+          prev_action.desiredCurvature = sm['controlsState'].curvature
+        blendful_active = desire == _DESIRE_NONE and DH.lane_change_state == _LANE_CHANGE_OFF
+        action = model.get_action_from_model(model_output, prev_action, lat_action_t, long_action_t, v_ego,
+                                             blendful, blendful_active, blendful_enabled)
+        prev_action = action
 
-    if 'speed_limit' in model.numpy_inputs:
-      inputs['speed_limit'] = np.zeros(1, dtype=np.float32)
+        # Compute RELC + DH directly from numpy outputs before packing/sending modelV2
+        desire_state = model_output['desire_state'][0].ravel()
+        lane_change_prob = float(desire_state[_DESIRE_LANE_CHANGE_LEFT]) + float(desire_state[_DESIRE_LANE_CHANGE_RIGHT])
+        left_edge, right_edge = RELC.update_from_outputs(model_output, v_ego)
+        DH.update(sm['carState'], lat_active, lane_change_prob, left_edge, right_edge)
 
-    mt1 = time.perf_counter()
-    try:
-      send_chestnut = (chestnut_state is not None and
-                       run_count % round(model.constants.MODEL_FREQ / SERVICE_LIST['chestnutGpuState'].frequency) == 0)
-      model_output = model.run(bufs, transforms, inputs, chestnut_state.send if send_chestnut else None)
-    except Exception:
-      if not model.chestnut:
-        raise
-      cloudlog.exception("big model failed, fall back to small")
-      params.put_bool("ChestnutActive", False)
-      assert small_model is not None
-      model = small_model
-      if chestnut_state is not None:
-        chestnut_state.big = False
-      run_count = 0
-      model_output = None
-    mt2 = time.perf_counter()
-    model_execution_time = mt2 - mt1
+        # Critical path: pack & send modelV2 immediately before non-critical messages
+        modelv2_send = messaging.new_message('modelV2')
+        fill_model_v2_msg(modelv2_send, model_output, action,
+                          publish_state, meta_main.frame_id, meta_extra.frame_id, frame_id,
+                          frame_drop_ratio, meta_main.timestamp_eof, model_execution_time, live_calib_seen, meta_constants)
+        modelv2_send.modelV2.big = model.chestnut
+        modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
+        modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
+        pm.send('modelV2', modelv2_send)
 
-    if model_output is not None:
-      modelv2_send = messaging.new_message('modelV2')
-      drivingdata_send = messaging.new_message('drivingModelData')
-      posenet_send = messaging.new_message('cameraOdometry')
-      mdv2sp_send = messaging.new_message('modelDataV2SP')
+        # Non-critical path: drivingModelData, cameraOdometry, modelDataV2SP
+        drivingdata_send = messaging.new_message('drivingModelData')
+        fill_driving_model_data(drivingdata_send, model_output, action,
+                                meta_main.frame_id, meta_extra.frame_id,
+                                frame_drop_ratio, model_execution_time, live_calib_seen,
+                                DH.lane_change_state, DH.lane_change_direction)
+        pm.send('drivingModelData', drivingdata_send)
 
-      if not sm['carControl'].latActive:
-        prev_action.desiredCurvature = sm['controlsState'].curvature
-      blendful_active = desire == log.Desire.none and DH.lane_change_state == log.LaneChangeState.off
-      action = model.get_action_from_model(model_output, prev_action, lat_action_t, long_action_t, v_ego,
-                                           partial(blendful.update, model_output, v_ego, blendful_active, enabled=blendful_enabled))
-      prev_action = action
-      fill_model_msg(drivingdata_send, modelv2_send, model_output, action,
-                     publish_state, meta_main.frame_id, meta_extra.frame_id, frame_id,
-                     frame_drop_ratio, meta_main.timestamp_eof, model_execution_time, live_calib_seen, meta_constants)
-      modelv2_send.modelV2.big = model.chestnut
+        posenet_send = messaging.new_message('cameraOdometry')
+        fill_pose_msg(posenet_send, model_output, meta_main.frame_id, vipc_dropped_frames, meta_main.timestamp_eof, live_calib_seen)
+        pm.send('cameraOdometry', posenet_send)
 
-      desire_state = modelv2_send.modelV2.meta.desireState
-      l_lane_change_prob = desire_state[log.Desire.laneChangeLeft]
-      r_lane_change_prob = desire_state[log.Desire.laneChangeRight]
-      lane_change_prob = l_lane_change_prob + r_lane_change_prob
-      left_edge, right_edge = RELC.update_and_fill(modelv2_send.modelV2, mdv2sp_send.modelDataV2SP, v_ego)
-      DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob, left_edge, right_edge)
-      modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
-      modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
-      mdv2sp_send.valid = modelv2_send.valid
-      mdv2sp_send.modelDataV2SP.laneTurnDirection = DH.lane_turn_direction
-      mdv2sp_send.modelDataV2SP.blendfulCurvature = blendful.curvature
-      mdv2sp_send.modelDataV2SP.blendfulTrust = float(blendful.trust)
-      mdv2sp_send.modelDataV2SP.modelCurvature = float(blendful.model_curvature)
-      mdv2sp_send.modelDataV2SP.blendfulGoingAround = bool(blendful.going_around)
-      mdv2sp_send.modelDataV2SP.blendfulLeftProb = blendful.l_prob
-      mdv2sp_send.modelDataV2SP.blendfulRightProb = blendful.r_prob
-      mdv2sp_send.modelDataV2SP.blendfulLaneWidth = float(blendful.lane_width.x)
-      drivingdata_send.drivingModelData.meta.laneChangeState = DH.lane_change_state
-      drivingdata_send.drivingModelData.meta.laneChangeDirection = DH.lane_change_direction
-
-      fill_pose_msg(posenet_send, model_output, meta_main.frame_id, vipc_dropped_frames, meta_main.timestamp_eof, live_calib_seen)
-      pm.send('modelV2', modelv2_send)
-      pm.send('drivingModelData', drivingdata_send)
-      pm.send('cameraOdometry', posenet_send)
-      pm.send('modelDataV2SP', mdv2sp_send)
-    last_vipc_frame_id = meta_main.frame_id
+        mdv2sp_send.logMonoTime = time.monotonic_ns()
+        mdv2sp_send.valid = live_calib_seen
+        mdv2sp.laneTurnDirection = DH.lane_turn_direction
+        mdv2sp.leftLaneChangeEdgeBlock = left_edge
+        mdv2sp.rightLaneChangeEdgeBlock = right_edge
+        mdv2sp.blendfulCurvature = blendful.curvature
+        mdv2sp.blendfulTrust = float(blendful.trust)
+        mdv2sp.modelCurvature = float(blendful.model_curvature)
+        mdv2sp.blendfulGoingAround = bool(blendful.going_around)
+        mdv2sp.blendfulLeftProb = blendful.l_prob
+        mdv2sp.blendfulRightProb = blendful.r_prob
+        mdv2sp.blendfulLaneWidth = float(blendful.lane_width.x)
+        pm.send('modelDataV2SP', mdv2sp_send.to_bytes())
+        if mdv2sp_clear_write is not None:
+          mdv2sp_clear_write()
+      last_vipc_frame_id = meta_main.frame_id
+  finally:
+    params_stop.set()
+    params_thread.join(timeout=1.0)
 
 if __name__ == "__main__":
   try:

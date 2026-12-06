@@ -113,10 +113,50 @@ def read_parts(path: str) -> tuple[dict, dict]:
   return parts, _MetadataUnpickler(io.BytesIO(bytes(blob[slice(*header["extras"])]))).load()
 
 
+def _read_extras(path: str) -> dict:
+  with open(path, "rb") as file:
+    magic_len = len(MAGIC)
+    prefix = file.read(magic_len + 8)
+    if len(prefix) < magic_len + 8 or prefix[:magic_len] != MAGIC:
+      raise ValueError(f"{path} is not a plain tinygrad model, recompile it with compile_modeld.py")
+    header_len = struct.unpack_from("<Q", prefix, magic_len)[0]
+    header = json.loads(file.read(header_len))
+    start = magic_len + 8 + header_len
+    blob_start = start + -start % ALIGNMENT
+    ex_start, ex_stop = header["extras"]
+    file.seek(blob_start + ex_start)
+    return _MetadataUnpickler(io.BytesIO(file.read(ex_stop - ex_start))).load()
+
+
+def _files_stamp(paths: tuple[str, ...]) -> str:
+  digest = hashlib.sha256()
+  for p in paths:
+    ap = os.path.abspath(p)
+    try:
+      st = os.stat(ap)
+      digest.update(f"{ap}:{st.st_size}:{st.st_mtime_ns}\n".encode())
+    except OSError:
+      digest.update(f"{ap}:missing\n".encode())
+  return digest.hexdigest()
+
+
 def _extended(path: str, extend) -> tuple[dict, dict, str]:
   parts, extras = read_parts(path)
   added = extend(parts, extras) if extend else {}
-  return parts | added, extras, _parts_digest(added) if added else ""
+  if not added:
+    return parts, extras, ""
+  stamp_fn = getattr(extend, "cache_stamp", None)
+  extra = stamp_fn(extras) if stamp_fn is not None else _parts_digest(added)
+  return parts | added, extras, extra
+
+
+def _extend_stamp(path: str, extend) -> str:
+  if extend is None:
+    return ""
+  stamp_fn = getattr(extend, "cache_stamp", None)
+  if stamp_fn is not None:
+    return stamp_fn(_read_extras(path))
+  return _extended(path, extend)[2]
 
 
 def load_model(path: str, device_map: dict | None = None, verify: bool = True, cache: bool = True, extend=None) -> dict:
@@ -133,15 +173,28 @@ def load_model(path: str, device_map: dict | None = None, verify: bool = True, c
 @functools.cache
 def tinygrad_identity() -> str:
   import tinygrad
-  root, digest = os.path.dirname(tinygrad.__file__), hashlib.sha256()
-  for directory, _, files in sorted(os.walk(root)):
-    for name in sorted(file for file in files if file.endswith(".py")):
-      with open(path := os.path.join(directory, name), "rb") as file:
-        digest.update(f"{os.path.relpath(path, root)}:".encode() + file.read())
+  root = os.path.dirname(tinygrad.__file__)
+  digest = hashlib.sha256()
+
+  def _walk(directory: str, prefix: str) -> None:
+    for entry in sorted(os.scandir(directory), key=lambda e: e.name):
+      name = entry.name
+      if entry.is_dir(follow_symlinks=False):
+        if name != "__pycache__":
+          _walk(entry.path, f"{prefix}{name}/")
+      elif name.endswith(".py"):
+        st = entry.stat()
+        digest.update(f"{prefix}{name}:{st.st_size}:{st.st_mtime_ns}\n".encode())
+
+  _walk(root, "")
   return digest.hexdigest()
 
 
 def _parts_digest(parts: dict) -> str:
+  if parts and all(getattr(blob, "source_paths", None) for _, (_, blob) in parts.items()):
+    entries = [(repr(key), _files_stamp(blob.source_paths))
+               for key, (_, blob) in sorted(parts.items(), key=lambda item: repr(item[0]))]
+    return hashlib.sha256(json.dumps(entries).encode()).hexdigest()
   digest = hashlib.sha256()
   for _, (header, blob) in sorted(parts.items(), key=lambda item: repr(item[0])):
     digest.update(json.dumps(header, sort_keys=True).encode())
@@ -162,11 +215,12 @@ def _cache_header_matches(file, path: str, device_map: dict | None, extra: str =
   return file.read(struct.unpack("<Q", file.read(8))[0]) == _cache_key(path, device_map, extra)
 
 
-def cache_is_fresh(path: str, device_map: dict | None = None) -> bool: # entry point for warmup proc
+def cache_is_fresh(path: str, device_map: dict | None = None, extend=None) -> bool: # entry point for warmup proc
   try:
     with open(f"{path}.cache", "rb") as file:
-      return _cache_header_matches(file, path, device_map)
-  except (OSError, struct.error):
+      extra = _extend_stamp(path, extend)
+      return _cache_header_matches(file, path, device_map, extra)
+  except (OSError, struct.error, ValueError):
     return False
 
 
@@ -272,12 +326,31 @@ def _program_uop(call: dict, lib: bytes):
                                UOp(Ops.SOURCE, arg=""), UOp(Ops.BINARY, arg=lib)), arg=info)
 
 
+_JIT_RUNTIME: tuple[Any, Any, Any] | None = None
+
+
+def _get_jit_runtime() -> tuple[Any, Any, Any]:
+  global _JIT_RUNTIME
+  if _JIT_RUNTIME is None:
+    import tinygrad.engine.jit as jit
+    from tinygrad import Tensor
+    from tinygrad.uop.ops import Ops
+    _JIT_RUNTIME = (jit._prepare_jit_inputs, Tensor, Ops.UNSHARD)
+  return _JIT_RUNTIME
+
+
 def _input_tensors(kwargs: dict) -> list:  # in _prepare_jit_inputs' order
-  from tinygrad import Tensor
-  tensors = [t for _, t in sorted(kwargs.items()) if t.__class__ is Tensor]
+  _, tensor_cls, _ = _JIT_RUNTIME or _get_jit_runtime()
+  tensors = [t for _, t in sorted(kwargs.items()) if t.__class__ is tensor_cls]
   for value in kwargs.values():
-    tensors += [t for t in (value.values() if isinstance(value, dict) else value if isinstance(value, (tuple, list)) else ())
-                if t.__class__ is Tensor and not any(t is y for y in tensors)]
+    if isinstance(value, dict):
+      for t in value.values():
+        if t.__class__ is tensor_cls and not any(t is y for y in tensors):
+          tensors.append(t)
+    elif isinstance(value, (tuple, list)):
+      for t in value:
+        if t.__class__ is tensor_cls and not any(t is y for y in tensors):
+          tensors.append(t)
   return tensors
 
 
@@ -285,19 +358,99 @@ class _Jit:
   def __init__(self, captured, input_names: list, buffers: list):
     self.captured, self.input_names, self.buffers = captured, input_names, buffers
 
+  def __getstate__(self):
+    return {"captured": self.captured, "input_names": self.input_names, "buffers": self.buffers}
+
   def __call__(self, *args, **kwargs):
-    import tinygrad.engine.jit as jit
-    from tinygrad.uop.ops import Ops
+    prepare_jit_inputs, tensor_cls, ops_unshard = _JIT_RUNTIME or _get_jit_runtime()
     # same names, no variables: the binding is the tensors' own uops, without _prepare_jit_inputs' graph rewrites
-    if not args and self.__dict__.get("_names") == sorted(kwargs):
-      tensors = _input_tensors(kwargs)
-      if all(t.uop.is_realized for t in tensors):
-        return self.captured([t.uop.src[0] if t.uop.op is Ops.UNSHARD else t.uop for t in tensors], {})
-    input_uops, var_vals, names, _ = jit._prepare_jit_inputs(args, kwargs)
+    if not args:
+      fast_plan = self.__dict__.get("_fast_plan")
+      if fast_plan is not None and tuple(kwargs) == fast_plan[0]:
+        _, direct_keys, container_specs, expected_len = fast_plan
+        uops = []
+        ok = True
+        if not container_specs:
+          for k in direct_keys:
+            t = kwargs[k]
+            if t.__class__ is not tensor_cls:
+              ok = False
+              break
+            u = t.uop
+            if not u.is_realized:
+              ok = False
+              break
+            uops.append(u.src[0] if u.op is ops_unshard else u)
+        else:
+          seen: set[int] = set()
+          for k in direct_keys:
+            t = kwargs[k]
+            if t.__class__ is not tensor_cls:
+              ok = False
+              break
+            u = t.uop
+            if not u.is_realized:
+              ok = False
+              break
+            seen.add(id(t))
+            uops.append(u.src[0] if u.op is ops_unshard else u)
+          if ok:
+            for ck, is_dict, expected_keys in container_specs:
+              val = kwargs[ck]
+              if is_dict:
+                if not isinstance(val, dict) or tuple(val) != expected_keys:
+                  ok = False
+                  break
+                for sub_k in expected_keys:
+                  t = val[sub_k]
+                  if t.__class__ is not tensor_cls:
+                    continue
+                  tid = id(t)
+                  if tid in seen:
+                    continue
+                  u = t.uop
+                  if not u.is_realized:
+                    ok = False
+                    break
+                  seen.add(tid)
+                  uops.append(u.src[0] if u.op is ops_unshard else u)
+                if not ok:
+                  break
+              else:
+                if not isinstance(val, (tuple, list)) or len(val) != expected_keys:
+                  ok = False
+                  break
+                for t in val:
+                  if t.__class__ is not tensor_cls:
+                    continue
+                  tid = id(t)
+                  if tid in seen:
+                    continue
+                  u = t.uop
+                  if not u.is_realized:
+                    ok = False
+                    break
+                  seen.add(tid)
+                  uops.append(u.src[0] if u.op is ops_unshard else u)
+                if not ok:
+                  break
+        if ok and len(uops) == expected_len:
+          return self.captured(uops, {})
+
+    input_uops, var_vals, names, _ = prepare_jit_inputs(args, kwargs)
     if names != self.input_names:
       raise ValueError(f"expected inputs {self.input_names}, got {names}")
     if not args and not var_vals:
-      self._names = sorted(kwargs)
+      direct_keys = tuple(k for k in sorted(kwargs) if kwargs[k].__class__ is tensor_cls)
+      container_specs = []
+      for ck, val in kwargs.items():
+        if val.__class__ is tensor_cls:
+          continue
+        if isinstance(val, dict):
+          container_specs.append((ck, True, tuple(val)))
+        elif isinstance(val, (tuple, list)):
+          container_specs.append((ck, False, len(val)))
+      self._fast_plan = (tuple(kwargs), direct_keys, tuple(container_specs), len(input_uops))
     return self.captured(input_uops, var_vals)
 
 

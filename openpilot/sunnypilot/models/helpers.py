@@ -190,22 +190,31 @@ def _get_model():
 # The following method(s) are modeld helper methods
 def plan_x_idxs_helper(constants, plan, model_output) -> list[float]:
   # times at X_IDXS according to plan.
-  LINE_T_IDXS = [np.nan] * constants.IDX_N
+  idx_n = constants.IDX_N
+  last_idx = idx_n - 1
+  x_idxs = constants.X_IDXS
+  t_idxs = constants.T_IDXS
+  LINE_T_IDXS = [np.nan] * idx_n
   LINE_T_IDXS[0] = 0.0
-  plan_x = model_output['plan'][0, :, plan.POSITION][:, 0].tolist()
-  for xidx in range(1, constants.IDX_N):
-    tidx = 0
+  pos = plan.POSITION
+  if isinstance(pos, slice) and pos.step in (None, 1):
+    plan_x = model_output['plan'][0, :, pos.start or 0].tolist()
+  else:
+    plan_x = model_output['plan'][0, :, pos][:, 0].tolist()
+  tidx = 0
+  for xidx in range(1, idx_n):
+    x_val = x_idxs[xidx]
     # increment tidx until we find an element that's further away than the current xidx
-    while tidx < constants.IDX_N - 1 and plan_x[tidx + 1] < constants.X_IDXS[xidx]:
+    while tidx < last_idx and plan_x[tidx + 1] < x_val:
       tidx += 1
-    if tidx == constants.IDX_N - 1:
+    if tidx == last_idx:
       # if the plan doesn't extend far enough, set plan_t to the max value (10s), then break
-      LINE_T_IDXS[xidx] = constants.T_IDXS[constants.IDX_N - 1]
+      LINE_T_IDXS[xidx] = t_idxs[last_idx]
       break
     # interpolate to find `t` for the current xidx
     current_x_val = plan_x[tidx]
     next_x_val = plan_x[tidx + 1]
-    p = (constants.X_IDXS[xidx] - current_x_val) / (next_x_val - current_x_val) if abs(
-      next_x_val - current_x_val) > 1e-9 else float('nan')
-    LINE_T_IDXS[xidx] = p * constants.T_IDXS[tidx + 1] + (1 - p) * constants.T_IDXS[tidx]
+    dx = next_x_val - current_x_val
+    p = (x_val - current_x_val) / dx if abs(dx) > 1e-9 else float('nan')
+    LINE_T_IDXS[xidx] = p * t_idxs[tidx + 1] + (1 - p) * t_idxs[tidx]
   return LINE_T_IDXS

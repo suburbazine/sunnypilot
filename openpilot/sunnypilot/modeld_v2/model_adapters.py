@@ -115,12 +115,13 @@ class LegacyModelAdapter(BaseModelAdapter):
 
     self.run_warp = self._load_warp()
     self._init_common()
+    self._policy_input_kwargs = {k: self.input_queues[k] for k in POLICY_INPUTS if k in self.input_queues}
+    self._warp_tfm_kwargs = {k: self.input_queues[k] for k in ('tfm', 'big_tfm') if k in self.input_queues}
     if not self.chestnut:
       yuv_size = self.frame_buf_params[self._road_key][3]
       frame_tensor = Tensor(np.zeros(yuv_size, dtype=np.uint8), device=self.WARP_DEV).contiguous().realize()
       big_frame_tensor = Tensor(np.zeros(yuv_size, dtype=np.uint8), device=self.WARP_DEV).contiguous().realize()
-      self.run_warp(**{k: self.input_queues[k] for k in ('tfm', 'big_tfm')},
-                    frame=frame_tensor, big_frame=big_frame_tensor)
+      self.run_warp(**self._warp_tfm_kwargs, frame=frame_tensor, big_frame=big_frame_tensor)
 
   def copy_frames(self, bufs):
     if self.chestnut:
@@ -129,14 +130,27 @@ class LegacyModelAdapter(BaseModelAdapter):
           data = bufs[key].data if hasattr(bufs[key], 'data') else bufs[key]
           np.copyto(self.frame_slots[key], np.frombuffer(data, dtype=np.uint8, count=self.frame_copy_size))
     else:
-      for key in bufs.keys():
-        data = bufs[key].data if hasattr(bufs[key], 'data') else bufs[key]
-        ptr = np.frombuffer(data, dtype=np.uint8).ctypes.data
-        yuv_size = self.frame_buf_params[key][3]
-        cache_key = (key, ptr)
-        if cache_key not in self._blob_cache:
-          self._blob_cache[cache_key] = Tensor.from_blob(ptr, (yuv_size,), dtype='uint8', device=self.WARP_DEV)
-        self.full_frames[key] = self._blob_cache[cache_key]
+      blob_cache = self._blob_cache
+      for key, buf in bufs.items():
+        idx = getattr(buf, 'idx', None)
+        if idx is not None:
+          cache_key = (key, idx)
+          cached = blob_cache.get(cache_key)
+          if cached is None:
+            ptr = np.frombuffer(buf.data, dtype=np.uint8).ctypes.data
+            yuv_size = self.frame_buf_params[key][3]
+            cached = Tensor.from_blob(ptr, (yuv_size,), dtype='uint8', device=self.WARP_DEV)
+            blob_cache[cache_key] = cached
+        else:
+          data = buf.data if hasattr(buf, 'data') else buf
+          ptr = np.frombuffer(data, dtype=np.uint8).ctypes.data
+          cache_key = (key, 'ptr', ptr)
+          cached = blob_cache.get(cache_key)
+          if cached is None:
+            yuv_size = self.frame_buf_params[key][3]
+            cached = Tensor.from_blob(ptr, (yuv_size,), dtype='uint8', device=self.WARP_DEV)
+            blob_cache[cache_key] = cached
+        self.full_frames[key] = cached
 
   def reset_warmup_buffers(self):
     for v in self.numpy_inputs.values():
@@ -147,11 +161,11 @@ class LegacyModelAdapter(BaseModelAdapter):
 
   def run(self):
     if self.chestnut:
-      return self.run_policy(**{k: self.input_queues[k] for k in POLICY_INPUTS if k in self.input_queues})
+      return self.run_policy(**self._policy_input_kwargs)
 
-    warped = self.run_warp(**{k: self.input_queues[k] for k in ('tfm', 'big_tfm')},
+    warped = self.run_warp(**self._warp_tfm_kwargs,
                            frame=self.full_frames[self._road_key], big_frame=self.full_frames[self._wide_key])
-    return self.run_policy(**{k: self.input_queues[k] for k in POLICY_INPUTS if k in self.input_queues}, warped=warped)
+    return self.run_policy(**self._policy_input_kwargs, warped=warped)
 
 
 class NativeTinygradAdapter(BaseModelAdapter):
@@ -190,32 +204,53 @@ class NativeTinygradAdapter(BaseModelAdapter):
     for name, next_name in self.state_pairs.items():
       state = self.input_queues[name]
       self.outputs[next_name] = input_view(state._buffer(), self.input_shapes[name][0], state.dtype, 0)
+    self._split_set = set(self.split)
+    self._run_kwargs: dict = {'host': self.host, **self.input_queues, 'output_buffers': self.outputs}
 
   def copy_frames(self, bufs):
+    blob_cache = self._blob_cache
     for i, key in enumerate(self._vision_input_names):
       if key not in bufs:
         continue
+      buf = bufs[key]
       if not self.split:
-        data = bufs[key].data if hasattr(bufs[key], 'data') else bufs[key]
+        data = buf.data if hasattr(buf, 'data') else buf
         np.copyto(self.frames[i], np.frombuffer(data, dtype=np.uint8, count=self.warp_frame_size))
-      elif (name := ('frame', 'big_frame')[i]) in self.split:
-        if isinstance(bufs[key], np.ndarray):  # cached memory: the GPU would read stale lines in place
-          self.frame_inputs[name] = Tensor(np.ascontiguousarray(bufs[key][:self.warp_frame_size]), device=self.model_device).realize()
+      elif (name := ('frame', 'big_frame')[i]) in self._split_set:
+        if isinstance(buf, np.ndarray):  # cached memory: the GPU would read stale lines in place
+          t = Tensor(np.ascontiguousarray(buf[:self.warp_frame_size]), device=self.model_device).realize()
+          self.frame_inputs[name] = t
+          self._run_kwargs[name] = t
           continue
-        ptr = np.frombuffer(bufs[key].data, dtype=np.uint8).ctypes.data  # visionipc buffers are coherent
-        if (key, ptr) not in self._blob_cache:
-          self._blob_cache[(key, ptr)] = Tensor.from_blob(ptr, (self.warp_frame_size,), dtype='uint8', device=self.model_device)
-        self.frame_inputs[name] = self._blob_cache[(key, ptr)]
+        idx = getattr(buf, 'idx', None)
+        if idx is not None:
+          cache_key = (key, idx)
+          cached = blob_cache.get(cache_key)
+          if cached is None:
+            ptr = np.frombuffer(buf.data, dtype=np.uint8).ctypes.data  # visionipc buffers are coherent
+            cached = Tensor.from_blob(ptr, (self.warp_frame_size,), dtype='uint8', device=self.model_device)
+            blob_cache[cache_key] = cached
+        else:
+          ptr = np.frombuffer(buf.data, dtype=np.uint8).ctypes.data  # visionipc buffers are coherent
+          cache_key = (key, 'ptr', ptr)
+          cached = blob_cache.get(cache_key)
+          if cached is None:
+            cached = Tensor.from_blob(ptr, (self.warp_frame_size,), dtype='uint8', device=self.model_device)
+            blob_cache[cache_key] = cached
+        self.frame_inputs[name] = cached
+        self._run_kwargs[name] = cached
 
   def reset_warmup_buffers(self) -> None:
     self.packed_input[:] = 0
+    for name in self.frame_inputs:
+      self._run_kwargs.pop(name, None)
     self.frame_inputs.clear()
     self._blob_cache.clear()
     for key in self.state_pairs:
       self.input_queues[key].assign(0).realize()
 
   def run(self):
-    self.run_model(host=self.host, **self.input_queues, **self.frame_inputs, output_buffers=self.outputs)
+    self.run_model(**self._run_kwargs)
     return self.outputs['outputs']
 
 

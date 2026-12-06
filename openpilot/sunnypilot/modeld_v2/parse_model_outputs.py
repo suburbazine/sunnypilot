@@ -1,26 +1,54 @@
+import functools
+import math
 import numpy as np
 from openpilot.sunnypilot.modeld_v2.constants import ModelConstants
+
+_PLAN_SHAPE = (ModelConstants.IDX_N, ModelConstants.PLAN_WIDTH)
+_LANE_LINES_SHAPE = (ModelConstants.NUM_LANE_LINES, ModelConstants.IDX_N, ModelConstants.LANE_LINES_WIDTH)
+_ROAD_EDGES_SHAPE = (ModelConstants.NUM_ROAD_EDGES, ModelConstants.IDX_N, ModelConstants.LANE_LINES_WIDTH)
+_POSE_SHAPE = (ModelConstants.POSE_WIDTH,)
+_WIDE_FROM_DEVICE_SHAPE = (ModelConstants.WIDE_FROM_DEVICE_WIDTH,)
+_LEAD_SHAPE = (ModelConstants.LEAD_TRAJ_LEN, ModelConstants.LEAD_WIDTH)
+_LAT_PLANNER_SOLUTION_SHAPE = (ModelConstants.IDX_N, ModelConstants.LAT_PLANNER_SOLUTION_WIDTH)
+_DESIRED_CURV_SHAPE = (ModelConstants.DESIRED_CURV_WIDTH,)
+_ACTION_SHAPE = (ModelConstants.ACTION_WIDTH,)
+_DESIRE_STATE_SHAPE = (ModelConstants.DESIRE_PRED_WIDTH,)
+_DESIRE_PRED_SHAPE = (ModelConstants.DESIRE_PRED_LEN, ModelConstants.DESIRE_PRED_WIDTH)
 
 
 def safe_exp(x, out=None):
   # -11 is around 10**14, more causes float16 overflow
-  return np.exp(np.clip(x, -np.inf, 11), out=out)
+  if out is not None:
+    np.minimum(x, 11, out=out)
+    return np.exp(out, out=out)
+  tmp = np.minimum(x, 11)
+  if isinstance(tmp, np.ndarray) and tmp.dtype.kind == 'f':
+    return np.exp(tmp, out=tmp)
+  return np.exp(tmp)
 
 
 def sigmoid(x):
+  if isinstance(x, np.ndarray) and (x.dtype == np.float32 or x.dtype == np.float64):
+    out = np.negative(x)
+    np.minimum(out, 11, out=out)
+    np.exp(out, out=out)
+    out += 1.0
+    np.reciprocal(out, out=out)
+    return out
   return 1. / (1. + safe_exp(-x))
 
 
 def softmax(x, axis=-1):
-  x -= np.max(x, axis=axis, keepdims=True)
+  x -= x.max(axis=axis, keepdims=True)
   if x.dtype == np.float32 or x.dtype == np.float64:
-    safe_exp(x, out=x)
+    np.exp(x, out=x)
   else:
     x = safe_exp(x)
-  x /= np.sum(x, axis=axis, keepdims=True)
+  x /= x.sum(axis=axis, keepdims=True)
   return x
 
 
+@functools.lru_cache(maxsize=64)
 def _infer_mhp(slice_size: int, prod_out_shape: int, max_in_n: int = 16, max_out_n: int = 6) -> tuple[int, int]:
   for out_n in range(max_out_n + 1):
     per = 2 * prod_out_shape + out_n
@@ -36,6 +64,7 @@ def _infer_mhp(slice_size: int, prod_out_shape: int, max_in_n: int = 16, max_out
 class Parser:
   def __init__(self, ignore_missing=False):
     self.ignore_missing = ignore_missing
+    self._mhp_cache: dict[tuple[str, int, tuple[int, ...]], tuple[int, int]] = {}
 
   def check_missing(self, outs, name):
     if name not in outs and not self.ignore_missing:
@@ -62,90 +91,100 @@ class Parser:
     raw = outs[name]
 
     if in_N == 0 and out_N == 0:
-      prod = int(np.prod(out_shape))
-      in_N, out_N = _infer_mhp(raw.shape[1], prod)
+      cache_key = (name, raw.shape[1], out_shape)
+      cached = self._mhp_cache.get(cache_key)
+      if cached is None:
+        cached = _infer_mhp(raw.shape[1], math.prod(out_shape))
+        self._mhp_cache[cache_key] = cached
+      in_N, out_N = cached
 
-    raw = raw.reshape((raw.shape[0], in_N, -1))
-
-    n_values = (raw.shape[2] - out_N)//2
-    pred_mu = raw[:,:,:n_values]
-    pred_std = safe_exp(raw[:,:,n_values: 2*n_values])
+    batch = raw.shape[0]
+    raw = raw.reshape((batch, in_N, -1))
+    n_values = (raw.shape[2] - out_N) // 2
 
     if in_N > 1 and out_N > 0:
-      weights = np.zeros((raw.shape[0], in_N, out_N), dtype=raw.dtype)
-      for i in range(out_N):
-        weights[:,:,i - out_N] = softmax(raw[:,:,i - out_N], axis=-1)
-
       if out_N == 1:
-        for fidx in range(weights.shape[0]):
-          idxs = np.argsort(weights[fidx][:,0])[::-1]
-          weights[fidx] = weights[fidx][idxs]
-          pred_mu[fidx] = pred_mu[fidx][idxs]
-          pred_std[fidx] = pred_std[fidx][idxs]
-      full_shape = tuple([raw.shape[0], in_N] + list(out_shape))
-      outs[name + '_weights'] = weights
-      outs[name + '_hypotheses'] = pred_mu.reshape(full_shape)
-      outs[name + '_stds_hypotheses'] = pred_std.reshape(full_shape)
-
-      pred_mu_final = np.zeros((raw.shape[0], out_N, n_values), dtype=raw.dtype)
-      pred_std_final = np.zeros((raw.shape[0], out_N, n_values), dtype=raw.dtype)
-      for fidx in range(weights.shape[0]):
-        for hidx in range(out_N):
-          idxs = np.argsort(weights[fidx,:,hidx])[::-1]
-          pred_mu_final[fidx, hidx] = pred_mu[fidx, idxs[0]]
-          pred_std_final[fidx, hidx] = pred_std[fidx, idxs[0]]
+        if batch == 1:
+          best = int(np.argmax(raw[0, :, -1]))
+          pred_mu_final = raw[:, best, :n_values]
+          pred_std_final = safe_exp(raw[:, best, n_values:2 * n_values])
+        else:
+          best = np.argmax(raw[:, :, -1], axis=1)
+          bidx = np.arange(batch)
+          pred_mu_final = raw[bidx, best, :n_values]
+          pred_std_final = safe_exp(raw[bidx, best, n_values:2 * n_values])
+      else:
+        if batch == 1:
+          best = np.argmax(raw[0, :, -out_N:], axis=0)
+          pred_mu_final = raw[0, best, :n_values][np.newaxis]
+          if out_N <= in_N:
+            pred_std_final = safe_exp(raw[0, best, n_values:2 * n_values])[np.newaxis]
+          else:
+            pred_std = safe_exp(raw[0, :, n_values:2 * n_values])
+            pred_std_final = pred_std[best][np.newaxis]
+        else:
+          best = np.argmax(raw[:, :, -out_N:], axis=1)
+          bidx = np.arange(batch)[:, np.newaxis]
+          pred_mu_final = raw[bidx, best, :n_values]
+          if out_N <= in_N:
+            pred_std_final = safe_exp(raw[bidx, best, n_values:2 * n_values])
+          else:
+            pred_std = safe_exp(raw[:, :, n_values:2 * n_values])
+            pred_std_final = pred_std[bidx, best]
     elif in_N > 1 and out_N == 0:
       # MHP without weights: keep every hypothesis intact, surface them as
       # ``*_hypotheses`` and propagate the full multi-hypothesis tensor.
-      full_shape = tuple([raw.shape[0], in_N] + list(out_shape))
+      pred_mu = raw[:, :, :n_values]
+      pred_std = safe_exp(raw[:, :, n_values:2 * n_values])
+      full_shape = (batch, in_N) + out_shape
       outs[name + '_hypotheses'] = pred_mu.reshape(full_shape)
       outs[name + '_stds_hypotheses'] = pred_std.reshape(full_shape)
       pred_mu_final = pred_mu
       pred_std_final = pred_std
     else:
-      pred_mu_final = pred_mu
-      pred_std_final = pred_std
+      pred_mu_final = raw[:, :, :n_values]
+      pred_std_final = safe_exp(raw[:, :, n_values:2 * n_values])
 
     if out_N > 1 or (in_N > 1 and out_N == 0):
       n_selections = out_N if out_N > 1 else in_N
-      final_shape = tuple([raw.shape[0], n_selections] + list(out_shape))
+      final_shape = (batch, n_selections) + out_shape
     else:
-      final_shape = tuple([raw.shape[0],] + list(out_shape))
+      final_shape = (batch,) + out_shape
     outs[name] = pred_mu_final.reshape(final_shape)
     outs[name + '_stds'] = pred_std_final.reshape(final_shape)
 
   def parse_outputs(self, outs: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
     if 'plan' in outs:
-      self.parse_mdn('plan', outs, out_shape=(ModelConstants.IDX_N, ModelConstants.PLAN_WIDTH))
+      self.parse_mdn('plan', outs, out_shape=_PLAN_SHAPE)
     if 'planplus' in outs:
-      self.parse_mdn('planplus', outs, out_shape=(ModelConstants.IDX_N, ModelConstants.PLAN_WIDTH))
+      self.parse_mdn('planplus', outs, out_shape=_PLAN_SHAPE)
     if 'lane_lines' in outs:
-      self.parse_mdn('lane_lines', outs, out_shape=(ModelConstants.NUM_LANE_LINES, ModelConstants.IDX_N, ModelConstants.LANE_LINES_WIDTH))
+      self.parse_mdn('lane_lines', outs, out_shape=_LANE_LINES_SHAPE)
     if 'road_edges' in outs:
-      self.parse_mdn('road_edges', outs, out_shape=(ModelConstants.NUM_ROAD_EDGES, ModelConstants.IDX_N, ModelConstants.LANE_LINES_WIDTH))
+      self.parse_mdn('road_edges', outs, out_shape=_ROAD_EDGES_SHAPE)
     if 'pose' in outs:
-      self.parse_mdn('pose', outs, out_shape=(ModelConstants.POSE_WIDTH,))
+      self.parse_mdn('pose', outs, out_shape=_POSE_SHAPE)
     if 'road_transform' in outs:
-      self.parse_mdn('road_transform', outs, out_shape=(ModelConstants.POSE_WIDTH,))
+      self.parse_mdn('road_transform', outs, out_shape=_POSE_SHAPE)
     if 'sim_pose' in outs:
-      self.parse_mdn('sim_pose', outs, out_shape=(ModelConstants.POSE_WIDTH,))
+      self.parse_mdn('sim_pose', outs, out_shape=_POSE_SHAPE)
     if 'wide_from_device_euler' in outs:
-      self.parse_mdn('wide_from_device_euler', outs, out_shape=(ModelConstants.WIDE_FROM_DEVICE_WIDTH,))
+      self.parse_mdn('wide_from_device_euler', outs, out_shape=_WIDE_FROM_DEVICE_SHAPE)
     if 'lead' in outs:
-      self.parse_mdn('lead', outs, out_shape=(ModelConstants.LEAD_TRAJ_LEN, ModelConstants.LEAD_WIDTH))
+      self.parse_mdn('lead', outs, out_shape=_LEAD_SHAPE)
     if 'lat_planner_solution' in outs:
-      self.parse_mdn('lat_planner_solution', outs, out_shape=(ModelConstants.IDX_N, ModelConstants.LAT_PLANNER_SOLUTION_WIDTH))
+      self.parse_mdn('lat_planner_solution', outs, out_shape=_LAT_PLANNER_SOLUTION_SHAPE)
     if 'desired_curvature' in outs:
-      self.parse_mdn('desired_curvature', outs, out_shape=(ModelConstants.DESIRED_CURV_WIDTH,))
+      self.parse_mdn('desired_curvature', outs, out_shape=_DESIRED_CURV_SHAPE)
     if 'action' in outs:
-      self.parse_mdn('action', outs, out_shape=(ModelConstants.ACTION_WIDTH,))
-    for k in ['lead_prob', 'lane_lines_prob', 'meta']:
+      self.parse_mdn('action', outs, out_shape=_ACTION_SHAPE)
+    for k in ('lead_prob', 'lane_lines_prob', 'meta'):
       if k in outs:
         self.parse_binary_crossentropy(k, outs)
     if 'desire_state' in outs:
-      self.parse_categorical_crossentropy('desire_state', outs, out_shape=(ModelConstants.DESIRE_PRED_WIDTH,))
+      self.parse_categorical_crossentropy('desire_state', outs, out_shape=_DESIRE_STATE_SHAPE)
     if 'desire_pred' in outs:
-      self.parse_categorical_crossentropy('desire_pred', outs, out_shape=(ModelConstants.DESIRE_PRED_LEN, ModelConstants.DESIRE_PRED_WIDTH))
+      self.parse_categorical_crossentropy('desire_pred', outs, out_shape=_DESIRE_PRED_SHAPE)
     return outs
 
   def parse_vision_outputs(self, outs: dict[str, np.ndarray]) -> dict[str, np.ndarray]:

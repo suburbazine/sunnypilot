@@ -7,6 +7,7 @@ import gc
 from functools import cached_property
 import os
 os.environ['GMMU'] = '0' # for chestnut fast loading, noop for qcom
+os.environ.setdefault('QCOM_PRIORITY', '1')
 os.environ.setdefault('AM_POWER_LIMIT', '100')
 os.environ.setdefault('AM_PERF_LEVEL', 'high')
 from tinygrad.device import Buffer, Device
@@ -35,7 +36,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.common.params import Params
 from openpilot.common.hardware.usb import cable_connected, usb_host_connected
 from openpilot.common.filter_simple import FirstOrderFilter
-from openpilot.common.realtime import config_realtime_process, DT_MDL
+from openpilot.common.realtime import config_realtime_process, drop_realtime, set_core_affinity, DT_MDL
 from openpilot.common.transformations.camera import DEVICE_CAMERAS
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 from openpilot.common.transformations.model import get_warp_matrix
@@ -45,7 +46,7 @@ from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.selfdrive.modeld.fill_model_msg import fill_model_msg, fill_driving_model_data, fill_pose_msg, PublishState
 from openpilot.selfdrive.modeld.constants import ModelConstants, Plan
 from openpilot.selfdrive.modeld.helpers import MODELS_DIR, chestnut_present, chestnut_compiled, modeld_pkl_path, load_oob, wait_for_chestnut
-from openpilot.sunnypilot.livedelay.helpers import get_lat_delay
+from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
 from openpilot.sunnypilot.modeld_v2.modeld_base import ModelStateBase
 from openpilot.sunnypilot.selfdrive.controls.lib.relc import RoadEdgeLaneChangeController
 
@@ -55,6 +56,9 @@ LAT_SMOOTH_SECONDS = 0.0
 LONG_SMOOTH_SECONDS = 0.3
 MIN_LAT_CONTROL_SPEED = 0.3
 BIG_MODEL_TIMEOUT = 60
+
+_DESIRE_LANE_CHANGE_LEFT = int(log.Desire.laneChangeLeft)
+_DESIRE_LANE_CHANGE_RIGHT = int(log.Desire.laneChangeRight)
 
 
 def get_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.ModelDataV2.Action,
@@ -165,6 +169,8 @@ class ModelState(ModelStateBase):
     self.output_slices = pickle.loads(base64.b64decode(jits['metadata']['metadata']['output_slices']))
 
     self.prev_desire = np.zeros(ModelConstants.DESIRE_LEN, dtype=np.float32)
+    self._prev_desire_idx = 0
+    self._desire_pulse_idx = 0
     self.chestnut = chestnut
 
     stride, y_height, uv_height, _ = get_nv12_info(cam_w, cam_h)
@@ -208,15 +214,33 @@ class ModelState(ModelStateBase):
     return {k: model_outputs[np.newaxis, v] for k,v in output_slices.items()}
 
   def run(self, bufs: Mapping[str, VisionBuf | np.ndarray], transforms: dict[str, np.ndarray],
-          inputs: dict[str, np.ndarray], after_enqueue: Callable[[], None] | None = None) -> dict[str, np.ndarray]:
+          inputs: dict[str, np.ndarray], after_enqueue: Callable[[], None] | None = None,
+          desire_idx: int | None = None) -> dict[str, np.ndarray]:
     for i, key in enumerate(self.vision_input_names):
       np.copyto(self.frames[i], np.frombuffer(bufs[key].data, dtype=np.uint8, count=self.frame_copy_size))
       self.npy['tfm'][i] = transforms[key]
 
     # Model decides when action is completed, so desire input is just a pulse triggered on rising edge
-    inputs['desire_pulse'][0] = 0
-    self.npy['desire'][:] = np.where(inputs['desire_pulse'] - self.prev_desire > .99, inputs['desire_pulse'], 0)
-    self.prev_desire[:] = inputs['desire_pulse']
+    desire_dst = self.npy['desire'].ravel()
+    if desire_idx is not None:
+      if self._desire_pulse_idx:
+        desire_dst[self._desire_pulse_idx] = 0.0
+        self._desire_pulse_idx = 0
+      d = desire_idx if 0 < desire_idx < ModelConstants.DESIRE_LEN else 0
+      if d != self._prev_desire_idx:
+        if self._prev_desire_idx:
+          self.prev_desire[self._prev_desire_idx] = 0.0
+        if d:
+          desire_dst[d] = 1.0
+          self._desire_pulse_idx = d
+          self.prev_desire[d] = 1.0
+        self._prev_desire_idx = d
+    else:
+      inputs['desire_pulse'][0] = 0
+      desire_dst[:] = np.where(inputs['desire_pulse'] - self.prev_desire > .99, inputs['desire_pulse'], 0).ravel()
+      self.prev_desire[:] = inputs['desire_pulse'].ravel()
+      self._prev_desire_idx = 0
+      self._desire_pulse_idx = 0
     self.npy['traffic_convention'][:] = inputs['traffic_convention']
     self.npy['action_t'][:] = inputs['action_t']
 
@@ -245,6 +269,8 @@ class ModelState(ModelStateBase):
     for key in self.state_pairs:
       self.input_queues[key].assign(0).realize()
     self.prev_desire[:] = 0
+    self._prev_desire_idx = 0
+    self._desire_pulse_idx = 0
 
 
 def main(demo=False):
@@ -357,140 +383,185 @@ def main(demo=False):
 
   DH = DesireHelper()
   RELC = RoadEdgeLaneChangeController()
+  DH.lane_turn_controller.read_params()
+  RELC._params_thread_started = True
+  DH.alc._params_thread_started = True
+  DH.lane_turn_controller._params_thread_started = True
+  params_stop = threading.Event()
 
-  while True:
-    # Keep receiving frames until we are at least 1 frame ahead of previous extra frame
-    while meta_main.timestamp_sof < meta_extra.timestamp_sof + 25000000:
-      buf_main = vipc_client_main.recv()
-      meta_main = FrameMeta(vipc_client_main)
-      if buf_main is None:
-        break
+  def _params_worker() -> None:
+    try:
+      drop_realtime()
+      set_core_affinity([0, 1, 2, 3])
+    except OSError:
+      pass
+    while not params_stop.wait(PARAMS_UPDATE_PERIOD):
+      try:
+        RELC.read_params()
+        DH.alc.read_params()
+        DH.lane_turn_controller.read_params()
+      except Exception:
+        cloudlog.exception("modeld params refresh failed")
 
-    if buf_main is None:
-      cloudlog.debug("vipc_client_main no frame")
-      continue
+  params_thread = threading.Thread(target=_params_worker, daemon=True)
+  params_thread.start()
 
-    if use_extra_client:
-      # Keep receiving extra frames until frame id matches main camera
-      while True:
-        buf_extra = vipc_client_extra.recv()
-        meta_extra = FrameMeta(vipc_client_extra)
-        if buf_extra is None or meta_main.timestamp_sof < meta_extra.timestamp_sof + 25000000:
+  traffic_convention = np.zeros(2, dtype=np.float32)
+  action_t = np.zeros(2, dtype=np.float32)
+  inputs: dict[str, np.ndarray] = {
+    'traffic_convention': traffic_convention,
+    'action_t': action_t,
+  }
+  bufs: dict[str, VisionBuf] = {}
+  transforms: dict[str, np.ndarray] = {}
+  mdv2sp_send = messaging.new_message('modelDataV2SP')
+  mdv2sp = mdv2sp_send.modelDataV2SP
+  mdv2sp_clear_write = getattr(mdv2sp_send, 'clear_write_flag', None)
+
+  frame_delay = DT_MDL # compensate for time passed since the frame was captured: current_time - timestamp_eof is 50ms on average
+  action_delay = DT_MDL / 2 # middle of the interval between model output (current state) and next frame (expected state)
+  long_action_t = long_delay + frame_delay + action_delay
+  chestnut_send_period = round(ModelConstants.MODEL_RUN_FREQ / SERVICE_LIST['chestnutGpuState'].frequency)
+
+  try:
+    while True:
+      # Keep receiving frames until we are at least 1 frame ahead of previous extra frame
+      while meta_main.timestamp_sof < meta_extra.timestamp_sof + 25000000:
+        buf_main = vipc_client_main.recv()
+        meta_main = FrameMeta(vipc_client_main)
+        if buf_main is None:
           break
 
-      if buf_extra is None:
-        cloudlog.debug("vipc_client_extra no frame")
+      if buf_main is None:
+        cloudlog.debug("vipc_client_main no frame")
         continue
 
-      if abs(meta_main.timestamp_sof - meta_extra.timestamp_sof) > 10000000:
-        cloudlog.error(f"frames out of sync! main: {meta_main.frame_id} ({meta_main.timestamp_sof / 1e9:.5f}),\
-                         extra: {meta_extra.frame_id} ({meta_extra.timestamp_sof / 1e9:.5f})")
+      if use_extra_client:
+        # Keep receiving extra frames until frame id matches main camera
+        while True:
+          buf_extra = vipc_client_extra.recv()
+          meta_extra = FrameMeta(vipc_client_extra)
+          if buf_extra is None or meta_main.timestamp_sof < meta_extra.timestamp_sof + 25000000:
+            break
 
-    else:
-      # Use single camera
-      buf_extra = buf_main
-      meta_extra = meta_main
+        if buf_extra is None:
+          cloudlog.debug("vipc_client_extra no frame")
+          continue
 
-    sm.update(0)
-    desire = DH.desire
-    is_rhd = sm["driverMonitoringState"].isRHD
-    frame_id = sm["narrowRoadCameraState"].frameId
-    v_ego = max(sm["carState"].vEgo, 0.)
-    model.lat_delay = get_lat_delay(params, sm["lateralDelay"].lateralDelay)
-    lat_delay = sm["lateralDelay"].lateralDelay + LAT_SMOOTH_SECONDS
-    if sm.updated["extrinsicsCalibration"] and sm.seen['narrowRoadCameraState'] and sm.seen['deviceState']:
-      device_from_calib_euler = np.array(sm["extrinsicsCalibration"].rpyCalib, dtype=np.float32)
-      dc = DEVICE_CAMERAS[(str(sm['deviceState'].deviceType), str(sm['narrowRoadCameraState'].sensor))]
-      main_intrinsics = dc.wide_road.intrinsics if main_wide_camera else dc.narrow_road.intrinsics
-      model_transform_main = get_warp_matrix(device_from_calib_euler, main_intrinsics, False).astype(np.float32)
-      has_wide_camera = use_extra_client or main_wide_camera
-      extra_intrinsics = dc.wide_road.intrinsics if has_wide_camera else dc.narrow_road.intrinsics
-      model_transform_extra = get_warp_matrix(device_from_calib_euler, extra_intrinsics, True).astype(np.float32)
-      extrinsics_calibration_seen = True
+        if abs(meta_main.timestamp_sof - meta_extra.timestamp_sof) > 10000000:
+          cloudlog.error(f"frames out of sync! main: {meta_main.frame_id} ({meta_main.timestamp_sof / 1e9:.5f}),\
+                           extra: {meta_extra.frame_id} ({meta_extra.timestamp_sof / 1e9:.5f})")
 
-    traffic_convention = np.zeros(2)
-    traffic_convention[int(is_rhd)] = 1
+      else:
+        # Use single camera
+        buf_extra = buf_main
+        meta_extra = meta_main
 
-    vec_desire = np.zeros(ModelConstants.DESIRE_LEN, dtype=np.float32)
-    if desire >= 0 and desire < ModelConstants.DESIRE_LEN:
-      vec_desire[desire] = 1
+      sm.update(0)
+      desire = DH.desire
+      is_rhd = sm["driverMonitoringState"].isRHD
+      frame_id = sm["narrowRoadCameraState"].frameId
+      v_ego = max(sm["carState"].vEgo, 0.)
+      lat_delay = sm["lateralDelay"].lateralDelay + LAT_SMOOTH_SECONDS
+      if sm.updated["extrinsicsCalibration"] and sm.seen['narrowRoadCameraState'] and sm.seen['deviceState']:
+        device_from_calib_euler = np.array(sm["extrinsicsCalibration"].rpyCalib, dtype=np.float32)
+        dc = DEVICE_CAMERAS[(str(sm['deviceState'].deviceType), str(sm['narrowRoadCameraState'].sensor))]
+        main_intrinsics = dc.wide_road.intrinsics if main_wide_camera else dc.narrow_road.intrinsics
+        model_transform_main = get_warp_matrix(device_from_calib_euler, main_intrinsics, False).astype(np.float32)
+        has_wide_camera = use_extra_client or main_wide_camera
+        extra_intrinsics = dc.wide_road.intrinsics if has_wide_camera else dc.narrow_road.intrinsics
+        model_transform_extra = get_warp_matrix(device_from_calib_euler, extra_intrinsics, True).astype(np.float32)
+        extrinsics_calibration_seen = True
 
-    # tracked dropped frames
-    vipc_dropped_frames = max(0, meta_main.frame_id - last_vipc_frame_id - 1)
-    frames_dropped = frame_dropped_filter.update(min(vipc_dropped_frames, 10))
-    if run_count < 10: # let frame drops warm up
-      frame_dropped_filter.x = 0.
-      frames_dropped = 0.
-    run_count = run_count + 1
+      if is_rhd:
+        traffic_convention[0] = 0.0
+        traffic_convention[1] = 1.0
+      else:
+        traffic_convention[0] = 1.0
+        traffic_convention[1] = 0.0
 
-    frame_drop_ratio = frames_dropped / (1 + frames_dropped)
+      # tracked dropped frames
+      vipc_dropped_frames = max(0, meta_main.frame_id - last_vipc_frame_id - 1)
+      frames_dropped = frame_dropped_filter.update(min(vipc_dropped_frames, 10))
+      if run_count < 10: # let frame drops warm up
+        frame_dropped_filter.x = 0.
+        frames_dropped = 0.
+      run_count = run_count + 1
 
-    bufs = {name: buf_extra if 'big' in name else buf_main for name in model.vision_input_names}
-    transforms = {name: model_transform_extra if 'big' in name else model_transform_main for name in model.vision_input_names}
-    frame_delay = DT_MDL # compensate for time passed since the frame was captured: current_time - timestamp_eof is 50ms on average
-    action_delay = DT_MDL / 2 # middle of the interval between model output (current state) and next frame (expected state)
-    lat_action_t = lat_delay + frame_delay + action_delay
-    long_action_t = long_delay + frame_delay + action_delay
-    inputs: dict[str, np.ndarray] = {
-      'desire_pulse': vec_desire,
-      'traffic_convention': traffic_convention,
-      'action_t': np.array([lat_action_t, long_action_t], dtype=np.float32),
-    }
+      frame_drop_ratio = frames_dropped / (1 + frames_dropped)
 
-    mt1 = time.perf_counter()
-    try:
-      send_chestnut = (chestnut_state is not None and
-                       run_count % round(ModelConstants.MODEL_RUN_FREQ / SERVICE_LIST['chestnutGpuState'].frequency) == 0)
-      model_output = model.run(bufs, transforms, inputs, chestnut_state.send if send_chestnut else None)
-    except Exception:
-      if not model.chestnut:
-        raise
-      # fallback to small model
-      cloudlog.exception("big model failed, fall back to small")
-      params.put_bool("ChestnutActive", False)
-      assert small_model is not None
-      model = small_model
-      assert model is not None
-      if chestnut_state is not None:
-        chestnut_state.big = False
-      run_count = 0
-      model_output = None
-    mt2 = time.perf_counter()
-    model_execution_time = mt2 - mt1
+      for name in model.vision_input_names:
+        if 'big' in name:
+          bufs[name] = buf_extra
+          transforms[name] = model_transform_extra
+        else:
+          bufs[name] = buf_main
+          transforms[name] = model_transform_main
+      lat_action_t = lat_delay + frame_delay + action_delay
+      action_t[0] = lat_action_t
+      action_t[1] = long_action_t
 
-    if model_output is not None:
-      modelv2_send = messaging.new_message('modelV2')
-      drivingdata_send = messaging.new_message('drivingModelData')
-      posenet_send = messaging.new_message('cameraOdometry')
-      mdv2sp_send = messaging.new_message('modelDataV2SP')
+      mt1 = time.perf_counter()
+      try:
+        send_chestnut = (chestnut_state is not None and run_count % chestnut_send_period == 0)
+        model_output = model.run(bufs, transforms, inputs, chestnut_state.send if send_chestnut else None, desire_idx=int(desire))
+      except Exception:
+        if not model.chestnut:
+          raise
+        # fallback to small model
+        cloudlog.exception("big model failed, fall back to small")
+        params.put_bool("ChestnutActive", False)
+        assert small_model is not None
+        model = small_model
+        assert model is not None
+        if chestnut_state is not None:
+          chestnut_state.big = False
+        run_count = 0
+        model_output = None
+      mt2 = time.perf_counter()
+      model_execution_time = mt2 - mt1
 
-      if not sm['carControl'].latActive:
-        prev_action.desiredCurvature = sm['controlsState'].curvature
-      action = get_action_from_model(model_output, prev_action, lat_action_t, long_action_t, v_ego)
-      prev_action = action
-      fill_model_msg(modelv2_send, model_output, action,
-                     publish_state, meta_main.frame_id, meta_extra.frame_id, frame_id,
-                     frame_drop_ratio, meta_main.timestamp_eof, model_execution_time, extrinsics_calibration_seen)
-      modelv2_send.modelV2.big = model.chestnut
+      if model_output is not None:
+        lat_active = sm['carControl'].latActive
+        if not lat_active:
+          prev_action.desiredCurvature = sm['controlsState'].curvature
+        action = get_action_from_model(model_output, prev_action, lat_action_t, long_action_t, v_ego)
+        prev_action = action
 
-      desire_state = modelv2_send.modelV2.meta.desireState
-      l_lane_change_prob = desire_state[log.Desire.laneChangeLeft]
-      r_lane_change_prob = desire_state[log.Desire.laneChangeRight]
-      lane_change_prob = l_lane_change_prob + r_lane_change_prob
-      left_edge, right_edge = RELC.update_and_fill(modelv2_send.modelV2, mdv2sp_send.modelDataV2SP, v_ego)
-      DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob, left_edge, right_edge)
-      modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
-      modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
-      mdv2sp_send.valid = modelv2_send.valid
-      mdv2sp_send.modelDataV2SP.laneTurnDirection = DH.lane_turn_direction
+        desire_state = model_output['desire_state'][0].ravel()
+        lane_change_prob = float(desire_state[_DESIRE_LANE_CHANGE_LEFT]) + float(desire_state[_DESIRE_LANE_CHANGE_RIGHT])
+        left_edge, right_edge = RELC.update_from_outputs(model_output, v_ego)
+        DH.update(sm['carState'], lat_active, lane_change_prob, left_edge, right_edge)
 
-      fill_driving_model_data(drivingdata_send, modelv2_send)
-      fill_pose_msg(posenet_send, model_output, meta_main.frame_id, vipc_dropped_frames, meta_main.timestamp_eof, extrinsics_calibration_seen)
-      pm.send('modelV2', modelv2_send)
-      pm.send('drivingModelData', drivingdata_send)
-      pm.send('cameraOdometry', posenet_send)
-      pm.send('modelDataV2SP', mdv2sp_send)
-    last_vipc_frame_id = meta_main.frame_id
+        modelv2_send = messaging.new_message('modelV2')
+        fill_model_msg(modelv2_send, model_output, action,
+                       publish_state, meta_main.frame_id, meta_extra.frame_id, frame_id,
+                       frame_drop_ratio, meta_main.timestamp_eof, model_execution_time, extrinsics_calibration_seen)
+        modelv2_send.modelV2.big = model.chestnut
+        modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
+        modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
+        pm.send('modelV2', modelv2_send)
+
+        drivingdata_send = messaging.new_message('drivingModelData')
+        fill_driving_model_data(drivingdata_send, modelv2_send, model_output)
+        pm.send('drivingModelData', drivingdata_send)
+
+        posenet_send = messaging.new_message('cameraOdometry')
+        fill_pose_msg(posenet_send, model_output, meta_main.frame_id, vipc_dropped_frames, meta_main.timestamp_eof, extrinsics_calibration_seen)
+        pm.send('cameraOdometry', posenet_send)
+
+        mdv2sp_send.logMonoTime = time.monotonic_ns()
+        mdv2sp_send.valid = extrinsics_calibration_seen
+        mdv2sp.laneTurnDirection = DH.lane_turn_direction
+        mdv2sp.leftLaneChangeEdgeBlock = left_edge
+        mdv2sp.rightLaneChangeEdgeBlock = right_edge
+        pm.send('modelDataV2SP', mdv2sp_send.to_bytes())
+        if mdv2sp_clear_write is not None:
+          mdv2sp_clear_write()
+      last_vipc_frame_id = meta_main.frame_id
+  finally:
+    params_stop.set()
+    params_thread.join(timeout=1.0)
 
 if __name__ == "__main__":
   try:

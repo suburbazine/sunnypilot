@@ -21,6 +21,7 @@ class LaneTurnController:
     self.params = Params()
     self.lane_turn_value = float(self.params.get("LaneTurnValue", return_default=True)) * CV.MPH_TO_MS
     self.param_read_counter = 0
+    self._params_thread_started = False
     self.enabled = self.params.get_bool("LaneTurnDesire")
 
   def read_params(self):
@@ -29,6 +30,8 @@ class LaneTurnController:
     self.lane_turn_value = min(float(LANE_CHANGE_SPEED_MIN), value)
 
   def update_params(self) -> None:
+    if self._params_thread_started:
+      return
     if self.param_read_counter % 50 == 0:
       self.read_params()
     self.param_read_counter += 1

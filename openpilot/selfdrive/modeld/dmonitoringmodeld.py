@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 import os
+os.environ.setdefault('QCOM_PRIORITY', '12')
 import base64
 from openpilot.selfdrive.modeld.helpers import MODELS_DIR, load_oob
 from tinygrad.tensor import Tensor
+from tinygrad.uop.ops import Ops
 import time
 import pickle
 import numpy as np
@@ -41,28 +43,76 @@ class ModelState:
     self.frame_buf_params = get_nv12_info(cam_w, cam_h)
     self.tensor_inputs = {k: Tensor(v, device=self.DEV).realize() for k,v in self.numpy_inputs.items()}
     self.calib_host = Tensor(self.numpy_inputs['calib'], device='NPY')._buffer()
-    self._blob_cache : dict[int, Tensor] = {}
+    self._blob_cache: dict = {}
+    self._last_transform_ref: np.ndarray | None = None
+    self._last_transform: np.ndarray | None = None
+    self._full_warp_linear = None
+    self._transform_stripped = False
     self.model_run = jits['run']
     self.outputs = {name: Tensor(np.zeros(shape, dtype=dtype), device=device).realize() for name, (shape, dtype, device) in jits['output_specs'].items()}
     with open(MODELS_DIR / f'dm_warp_{cam_w}x{cam_h}_tinygrad.pkl', "rb") as f:
       self.image_warp = pickle.load(f)['run']
 
-  def run(self, buf: VisionBuf, calib: np.ndarray, transform: np.ndarray) -> tuple[np.ndarray, float]:
-    self.numpy_inputs['calib'][0,:] = calib
+  def _strip_constant_transform_copy(self) -> None:
+    if self.DEV != 'QCOM' or self._transform_stripped:
+      return
+    captured = getattr(self.image_warp, 'captured', None)
+    if captured is None or () not in captured._linears:
+      return
+    linear, staging = captured._linears[()]
+    if len(linear.src) < 2:
+      return
+    s0 = linear.src[0]
+    first = s0.src[0] if s0.op is Ops.AFTER else s0
+    if (first.op is Ops.CALL and len(first.src) >= 3 and
+        first.src[0].op is Ops.STORE and first.src[1].device == 'QCOM' and first.src[2].device == 'NPY'):
+      self._full_warp_linear = (linear, staging)
+      captured._linears[()] = (linear.replace(src=linear.src[1:]), staging)
+      self._transform_stripped = True
+
+  def run(self, buf: VisionBuf, calib: np.ndarray, transform: np.ndarray,
+          calib_updated: bool | None = None) -> tuple[np.ndarray, float]:
+    need_calib_copy = calib_updated is True or (calib_updated is None and not np.array_equal(self.numpy_inputs['calib'][0], calib))
+    if need_calib_copy:
+      self.numpy_inputs['calib'][0, :] = calib
 
     t1 = time.perf_counter()
-    self.tensor_inputs['calib']._buffer().copy_from(self.calib_host)
+    if need_calib_copy:
+      self.tensor_inputs['calib']._buffer().copy_from(self.calib_host)
 
-    ptr = np.frombuffer(buf.data, dtype=np.uint8).ctypes.data
-    # There is a ringbuffer of imgs, just cache tensors pointing to all of them
-    if ptr not in self._blob_cache:
-      self._blob_cache[ptr] = Tensor.from_blob(ptr, (self.frame_buf_params[3],), dtype='uint8', device=self.DEV)
+    idx = getattr(buf, 'idx', None)
+    if idx is not None:
+      frame_tensor = self._blob_cache.get(idx)
+      if frame_tensor is None:
+        ptr = np.frombuffer(buf.data, dtype=np.uint8).ctypes.data
+        frame_tensor = Tensor.from_blob(ptr, (self.frame_buf_params[3],), dtype='uint8', device=self.DEV)
+        self._blob_cache[idx] = frame_tensor
+    else:
+      ptr = np.frombuffer(buf.data, dtype=np.uint8).ctypes.data
+      cache_key = ('ptr', ptr)
+      frame_tensor = self._blob_cache.get(cache_key)
+      if frame_tensor is None:
+        frame_tensor = Tensor.from_blob(ptr, (self.frame_buf_params[3],), dtype='uint8', device=self.DEV)
+        self._blob_cache[cache_key] = frame_tensor
 
-    self.warp_inputs_np['transform'][:] = transform[:]
-    self.tensor_inputs['input_img'] = self.image_warp(input_frame=self._blob_cache[ptr], M_inv=self.warp_inputs['transform'])
+    transform_changed = (
+      self._last_transform is None or
+      (transform is not self._last_transform_ref and not np.array_equal(self._last_transform, transform))
+    )
+    if transform_changed:
+      self.warp_inputs_np['transform'][:] = transform[:]
+      if self._transform_stripped and self._full_warp_linear is not None:
+        self.image_warp.captured._linears[()] = self._full_warp_linear
+        self._transform_stripped = False
+
+    self.tensor_inputs['input_img'] = self.image_warp(input_frame=frame_tensor, M_inv=self.warp_inputs['transform'])
+    if transform_changed:
+      self._last_transform_ref = transform
+      self._last_transform = transform.copy()
+      self._strip_constant_transform_copy()
 
     self.model_run(output_buffers=self.outputs, **self.tensor_inputs)
-    output = self.outputs['outputs'].numpy().astype(np.float32).reshape(-1)
+    output = self.outputs['outputs'].numpy().astype(np.float32, copy=False).ravel()
 
     t2 = time.perf_counter()
     return output, t2 - t1
@@ -139,11 +189,12 @@ def main():
       model_transform = np.linalg.inv(np.dot(dmonitoringmodel_intrinsics, np.linalg.inv(cam.intrinsics))).astype(np.float32)
 
     sm.update(0)
-    if sm.updated["extrinsicsCalibration"]:
-      calib[:] = np.array(sm["extrinsicsCalibration"].rpyCalib)
+    calib_updated = sm.updated["extrinsicsCalibration"]
+    if calib_updated:
+      calib[:] = sm["extrinsicsCalibration"].rpyCalib
 
     t1 = time.perf_counter()
-    model_output, gpu_execution_time = model.run(buf, calib, model_transform)
+    model_output, gpu_execution_time = model.run(buf, calib, model_transform, calib_updated=calib_updated)
     t2 = time.perf_counter()
     raw_pred = model_output.tobytes() if SEND_RAW_PRED else b''
     model_output = slice_outputs(model_output, model.output_slices)

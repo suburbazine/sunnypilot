@@ -43,6 +43,7 @@ class AutoLaneChangeController:
 
     self.lane_change_wait_timer = 0.0
     self.param_read_counter = 0
+    self._params_thread_started = False
     self.lane_change_delay = 0.0
 
     self.lane_change_set_timer = self.params.get("AutoLaneChangeTimer", return_default=True)
@@ -68,6 +69,8 @@ class AutoLaneChangeController:
     self.lane_change_set_timer = self.params.get("AutoLaneChangeTimer", return_default=True)
 
   def update_params(self) -> None:
+    if self._params_thread_started:
+      return
     if self.param_read_counter % 50 == 0:
       self.read_params()
     self.param_read_counter += 1

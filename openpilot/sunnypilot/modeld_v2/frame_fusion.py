@@ -5,14 +5,17 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 import bisect
+import hashlib
 import itertools
+import json
 import math
 from functools import partial
 
 from openpilot.common.basedir import BASEDIR
-from openpilot.sunnypilot.modeld_v2.helpers import _dtype, read_parts
+from openpilot.sunnypilot.modeld_v2.helpers import _dtype, _files_stamp, read_parts
 
 SPLIT_FRAMES = ("big_frame", "frame")
+EXTRA_WARPS = {"light_img": "light_tfm"}
 
 
 def pack_layout(shapes: dict[str, tuple], frame_size: int) -> tuple[dict[str, int], int]:
@@ -21,8 +24,6 @@ def pack_layout(shapes: dict[str, tuple], frame_size: int) -> tuple[dict[str, in
     offsets[name], offset = offset, offset + -(-math.prod(shape) * 4 // 128) * 128
   return offsets | {"frames": offset}, offset + 2 * frame_size
 
-EXTRA_WARPS = {"light_img": "light_tfm"}
-SPLIT_FRAMES = ("big_frame", "frame")
 
 def host_shapes(input_shapes: dict[str, tuple], states) -> dict[str, tuple]:
   shapes = {name: shape for name, shape in input_shapes.items() if name not in states and name != "new_img" and name not in EXTRA_WARPS}
@@ -30,18 +31,30 @@ def host_shapes(input_shapes: dict[str, tuple], states) -> dict[str, tuple]:
 
 
 class _Blobs:  # the model's and the warp's blobs as one address space, for a part whose ranges span both files
-  def __init__(self, *blobs):
+  def __init__(self, *blobs, source_paths: tuple[str, ...] = ()):
     self.blobs, self.starts = blobs, list(itertools.accumulate([0] + [len(blob) for blob in blobs[:-1]]))
+    self.source_paths = source_paths
 
   def __getitem__(self, span: slice):
     index = bisect.bisect_right(self.starts, span.start) - 1
     return self.blobs[index][span.start - self.starts[index]:span.stop - self.starts[index]]
 
 
+def _fused_cache_stamp(warp_path: str, light_warp_path: str, extras: dict) -> str:
+  if "input_specs" not in extras:
+    return ""
+  paths = {"light_img": light_warp_path}
+  source_paths = (__file__, warp_path, *(paths[img] for img in EXTRA_WARPS if img in extras["input_specs"]))
+  return hashlib.sha256(json.dumps([(repr("run"), _files_stamp(source_paths))]).encode()).hexdigest()
+
+
 def fused_with_warp(cam_w: int, cam_h: int, chestnut: bool):  # load_model's extend: a native model runs upload, warp and model as one submit
   models, big = f"{BASEDIR}/openpilot/sunnypilot/modeld_v2/models", 'big_' if chestnut else ''
-  return partial(frame_part, f"{models}/{big}driving_warp_{cam_w}x{cam_h}_tinygrad.pkl",
-                 light_warp_path=f"{models}/{big}driving_lightwarp_{cam_w}x{cam_h}_tinygrad.pkl")
+  warp_path = f"{models}/{big}driving_warp_{cam_w}x{cam_h}_tinygrad.pkl"
+  light_warp_path = f"{models}/{big}driving_lightwarp_{cam_w}x{cam_h}_tinygrad.pkl"
+  fn = partial(frame_part, warp_path, light_warp_path=light_warp_path)
+  fn.cache_stamp = partial(_fused_cache_stamp, warp_path, light_warp_path)  # type: ignore[attr-defined]
+  return fn
 
 
 def frame_part(warp_path: str, parts: dict, extras: dict, light_warp_path: str = "") -> dict:
@@ -95,4 +108,5 @@ def frame_part(warp_path: str, parts: dict, extras: dict, light_warp_path: str =
                      remap(warp["calls"], warp_inputs(warp, "tfm"), len(model["buffers"]), shift) +
                      [c for p, b0, bb, tfm in extra_at.values() for c in remap(p["calls"], warp_inputs(p, tfm), b0, bb)] +
                      remap(model["calls"], model_inputs, 0, 0)}
-  return {"run": (header, _Blobs(model_blob, warp_blob, *(blob for *_, blob in extra)))}
+  source_paths = (__file__, warp_path, *(paths[img] for img, *_ in extra))
+  return {"run": (header, _Blobs(model_blob, warp_blob, *(blob for *_, blob in extra), source_paths=source_paths))}
