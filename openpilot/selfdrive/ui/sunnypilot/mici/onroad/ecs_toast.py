@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 import time
-import pyray as rl
+import raylib_nb as rl
 
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.sunnypilot.mando_ecs.can_bridge import ECS_UI_SOCK_PATH, EcsJsonReceiver

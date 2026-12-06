@@ -142,6 +142,7 @@ class Car:
       # continue onto next fingerprinting step in pandad
       self.params.put_bool("FirmwareQueryDone", True, block=True)
     else:
+      assert RI is not None
       self.CI, self.CP, self.CP_SP = CI, CI.CP, CI.CP_SP
       self.RI = RI
 
@@ -306,11 +307,8 @@ class Car:
 
     if RD is not None:
       tracks_msg = messaging.new_message('radarTracks')
-      errs = RD.errors
-      if _RADAR_ERROR_SCHEMA_FAST:
-        tracks_msg.valid = not (errs.canError or errs.radarFault or errs.wrongConfig or errs.radarUnavailableTemporary)
-      else:
-        tracks_msg.valid = not any(errs.to_dict().values())
+      # only CAN errors are invalid like carState, selfdrived handles the radar's own errors
+      tracks_msg.valid = not RD.errors.canError
       tracks_msg.radarTracks = RD
       pm.send('radarTracks', tracks_msg)
 

@@ -440,8 +440,8 @@ class TestMandoEcsProtocol(unittest.TestCase):
       self.assertIsNone(ctrl.step())
     self.assertEqual(tx, [])
 
-    # All 11 documented SP alerts exist in SP_ALERT_PATTERNS
-    self.assertEqual(len(SP_ALERT_PATTERNS), 11)
+    # All documented SP alerts (incl. warningImmediateSystem/User + complete) exist in SP_ALERT_PATTERNS
+    self.assertEqual(len(SP_ALERT_PATTERNS), 13)
     self.assertNotIn(ALERT_NONE, SP_ALERT_PATTERNS)
 
   @unittest.skipUnless(_HAS_CAPNP, "requires capnp/cereal environment")
@@ -474,7 +474,7 @@ class TestMandoEcsProtocol(unittest.TestCase):
       s.cluster_chime.step()
     self.assertEqual(tx, [])
 
-    s.update_alert(AudibleAlert.warningImmediate)
+    s.update_alert(AudibleAlert.warningImmediateSystem)
     for _ in range(4):
       s.cluster_chime.step()
     self.assertEqual(tx, [True] * 4)

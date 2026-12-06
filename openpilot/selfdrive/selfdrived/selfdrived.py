@@ -139,6 +139,7 @@ class SelfdriveD:
     self.is_metric = self.params.get_bool("IsMetric")
     self.is_ldw_enabled = self.params.get_bool("IsLdwEnabled")
     self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
+    openpilot_enabled = self.params.get_bool("OpenpilotEnabledToggle")
 
     car_recognized = self.CP.brand != 'mock'
 
@@ -168,6 +169,7 @@ class SelfdriveD:
       self.params
     )
     self.recalibrating_seen = False
+    self.startup_cruise_checked = False
     self.dm_lockout_set = False
     self.dm_uncertain_alerted = False
     self.state_machine = StateMachine()
@@ -187,9 +189,9 @@ class SelfdriveD:
     elif self.CP.secOcRequired and not self.CP.secOcKeyAvailable:
       self.startup_event = EventName.startupNoSecOcKey
 
-    if not car_recognized:
+    set_offroad_alert("Offroad_CarUnrecognized", not car_recognized)
+    if not car_recognized and openpilot_enabled:
       self.events.add(EventName.carUnrecognized, static=True)
-      set_offroad_alert("Offroad_CarUnrecognized", True)
     elif self.CP.passive:
       self.events.add(EventName.dashcamMode, static=True)
 
@@ -516,6 +518,12 @@ class SelfdriveD:
         (CS.regenBraking and (not self.CS_prev.regenBraking or not CS.standstill)):
         self.events.add(EventName.pedalPressed)
 
+      # Audible alert when stock cruise was already on at startup, since openpilot will cancel it
+      if not self.startup_cruise_checked:
+        self.startup_cruise_checked = True
+        if (CS.cruiseState if cruise_state is None else cruise_state).enabled and not self.events.contains(ET.ENABLE) and not REPLAY:
+          self.events.add(EventName.startupCruiseCanceled)
+
     # Create events for temperature, disk space, and memory (cached at 2 Hz from deviceState)
     if self._ds_overheat:
       self.events.add(EventName.overheat)
@@ -608,6 +616,7 @@ class SelfdriveD:
     if self._has_calibrated_pose and not self._not_car:
       excessive_actuation = self.excessive_actuation_check.update_calibrated(
         cc, CS, self._calibrated_accel_x, self._calibrated_yaw_rate, self._vp_roll_sin_g,
+        vp_valid=self._vp_valid, controls_curvature=controlstate.curvature,
         steering_pressed=steering_pressed, v_ego=v_ego,
       )
       if not self.excessive_actuation and excessive_actuation is not None:

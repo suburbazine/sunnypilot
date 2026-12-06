@@ -27,11 +27,14 @@ ALERT_ENGAGE = 1
 ALERT_DISENGAGE = 2
 ALERT_REFUSE = 3
 ALERT_WARNING_SOFT = 4
-ALERT_WARNING_IMMEDIATE = 5
+ALERT_WARNING_IMMEDIATE_SYSTEM = 5
+ALERT_WARNING_IMMEDIATE = ALERT_WARNING_IMMEDIATE_SYSTEM  # legacy alias
 ALERT_PROMPT = 6
 ALERT_PROMPT_REPEAT = 7
 ALERT_PROMPT_DISTRACTED = 8
 ALERT_PRE_ALERT = 9
+ALERT_COMPLETE = 10
+ALERT_WARNING_IMMEDIATE_USER = 11
 ALERT_PROMPT_SINGLE_LOW = 31
 ALERT_PROMPT_SINGLE_HIGH = 32
 
@@ -47,7 +50,7 @@ class ChimePattern:
   loop: bool = False
 
 
-# Distinct cluster-chime cadences for all 11 Sunnypilot AudibleAlert + AudibleAlertSP tones
+# Distinct cluster-chime cadences for all Sunnypilot AudibleAlert + AudibleAlertSP tones
 SP_ALERT_PATTERNS: dict[int, ChimePattern] = {
   # One-shot cues
   ALERT_ENGAGE: ChimePattern(((True, 4),), loop=False),                               # 1x crisp chime (200 ms)
@@ -55,13 +58,15 @@ SP_ALERT_PATTERNS: dict[int, ChimePattern] = {
   ALERT_REFUSE: ChimePattern(((True, 4), (False, 4), (True, 4)), loop=False),         # 2x quick chimes (200/200/200 ms)
   ALERT_PROMPT: ChimePattern(((True, 4), (False, 5), (True, 4)), loop=False),         # 2x chimes (200/250/200 ms)
   ALERT_PRE_ALERT: ChimePattern(((True, 4),), loop=False),                            # 1x crisp chime (200 ms)
+  ALERT_COMPLETE: ChimePattern(((True, 4),), loop=False),                             # 1x crisp chime (200 ms)
   ALERT_PROMPT_SINGLE_LOW: ChimePattern(((True, 6),), loop=False),                    # 1x longer chime (300 ms)
   ALERT_PROMPT_SINGLE_HIGH: ChimePattern(((True, 4),), loop=False),                   # 1x crisp chime (200 ms)
   # Looping warnings (repeat until alert clears)
   ALERT_PROMPT_REPEAT: ChimePattern(((True, 4), (False, 16)), loop=True),             # 1.00 s cadence
   ALERT_PROMPT_DISTRACTED: ChimePattern(((True, 4), (False, 12)), loop=True),         # 0.80 s cadence
   ALERT_WARNING_SOFT: ChimePattern(((True, 4), (False, 8)), loop=True),               # 0.60 s cadence
-  ALERT_WARNING_IMMEDIATE: ChimePattern(((True, 4), (False, 5)), loop=True),          # 0.45 s urgent cadence
+  ALERT_WARNING_IMMEDIATE_SYSTEM: ChimePattern(((True, 4), (False, 5)), loop=True),   # 0.45 s urgent cadence
+  ALERT_WARNING_IMMEDIATE_USER: ChimePattern(((True, 4), (False, 5)), loop=True),     # 0.45 s urgent cadence
 }
 
 DEFAULT_ONE_SHOT_PATTERN = ChimePattern(((True, 4),), loop=False)

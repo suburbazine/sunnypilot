@@ -38,7 +38,7 @@ class LatControlTorqueJerkAware(LatControlTorqueExtBase):
       LatControlInputs(self._measurement, roll_compensation, v_ego, a_ego), torque_params, gravity_adjusted=False
     )
 
-    self._pid_log.error = float(torque_from_setpoint - torque_from_measurement)  # ty: ignore[invalid-assignment]
+    self._pid_log.error = float(torque_from_setpoint - torque_from_measurement)
     self._ff = torque_fn(
       LatControlInputs(gravity_adjusted_lateral_accel, roll_compensation, v_ego, a_ego), torque_params, gravity_adjusted=True
     )

@@ -8,6 +8,8 @@ from bisect import bisect_right
 import math
 import numpy as np
 
+from openpilot.cereal import log
+
 from openpilot.common.pid import PIDController
 from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N, _fast_interp
 from openpilot.selfdrive.modeld.constants import ModelConstants
@@ -108,8 +110,8 @@ class LatControlTorqueExtBase:
     self.torque_params = lac_torque.torque_params
 
     self._ff = 0.0
-    self._pid = PIDController(KP, KI)
-    self._pid_log = None
+    self._pid = PIDController(KP, KI, pos_limit=lac_torque.steer_max, neg_limit=-lac_torque.steer_max, rate=1 / lac_torque.dt)
+    self._pid_log = log.ControlsState.LateralTorqueState.new_message()
     self._setpoint = 0.0
     self._measurement = 0.0
     self._roll_compensation = 0.0
@@ -188,7 +190,7 @@ class LatControlTorqueExtBase:
     actual_curvature_rate = -VM.calc_curvature(math.radians(CS.steeringRateDeg), v_ego, 0.0)
     self.actual_lateral_jerk = actual_curvature_rate * (v_ego * v_ego)
 
-    if self.model_valid:
+    if self.model_valid and self.model_v2 is not None:
       # prepare "look-ahead" desired lateral jerk
       lookahead = _fast_interp(v_ego, self.friction_look_ahead_bp, self.friction_look_ahead_v)
       idx = bisect_right(_T_IDXS, lookahead)
