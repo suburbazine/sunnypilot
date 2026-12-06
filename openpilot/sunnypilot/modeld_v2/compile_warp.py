@@ -22,21 +22,32 @@ def main():
   args = parser.parse_args()
 
   from examples.openpilot.compile_warp import make_frame_prepare, parse_frame, parse_size
-  from tinygrad import Device, Tensor, TinyJit
+  from tinygrad import Context, Device, Tensor, TinyJit, dtypes
   frame = parse_frame(args.frame)
-  warp = make_frame_prepare(frame, *parse_size(args.warp_to))
+  model_w, model_h = parse_size(args.warp_to)
+  warp = make_frame_prepare(frame, model_w, model_h)
   n = 1 if args.light else 2
   cams = list(range(n))
   rng = np.random.default_rng(42)
   frames = rng.integers(0, 256, (2, frame.size), dtype=np.uint8)
   m_inv = Tensor((rng.standard_normal((n, 3, 3)) * 8).astype(np.float32), device=Device.DEFAULT).realize()
+
+  def warp_views(M_inv, view_frames):
+    with Context(SPLIT_REDUCEOP=0):
+      if n == 1:
+        return warp(view_frames[0], M_inv[0]).unsqueeze(0).realize()
+      out = Tensor.empty(n, 6, model_h // 2, model_w // 2, dtype=dtypes.uint8, device=Device.DEFAULT)
+      for i, vf in enumerate(view_frames):
+        out[i].assign(warp(vf, M_inv[i]))
+      return out.realize()
+
   if args.split_frames:
     names = [("frame", "big_frame")[c] for c in cams]
-    run = TinyJit(lambda M_inv, **f: Tensor.stack(*(warp(f[nm], M_inv[i]) for i, nm in enumerate(names))), prune=True)
+    run = TinyJit(lambda M_inv, **f: warp_views(M_inv, [f[nm] for nm in names]), prune=True)
     inputs = {nm: Tensor(frames[c], device=Device.DEFAULT).realize() for nm, c in zip(names, cams, strict=True)} | {"M_inv": m_inv}
     specs = {nm: ((frame.size,), "|u1", Device.DEFAULT) for nm in names} | {"M_inv": ((n, 3, 3), "<f4", Device.DEFAULT)}  # noqa: C420
   else:
-    run = TinyJit(lambda input_frame, M_inv: Tensor.stack(*(warp(input_frame[c], M_inv[i]) for i, c in enumerate(cams))), prune=True)
+    run = TinyJit(lambda input_frame, M_inv: warp_views(M_inv, [input_frame[c] for c in cams]), prune=True)
     inputs = {"input_frame": Tensor(frames, device=Device.DEFAULT).realize(), "M_inv": m_inv}
     specs = {"input_frame": ((2, frame.size), "|u1", Device.DEFAULT), "M_inv": ((n, 3, 3), "<f4", Device.DEFAULT)}
   with record_kernel_linear() as recorded:

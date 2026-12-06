@@ -69,7 +69,8 @@ void CameraServer::cameraThread(Camera &cam) {
           .timestamp_sof = eidx.getTimestampSof(),
           .timestamp_eof = eidx.getTimestampEof(),
       };
-      vipc_server_->send(yuv, &extra);
+      // Replay writes NV12 frames on CPU (FFmpeg/i420_to_nv12 or V4LDecoder copyBuffer), so clean CPU caches.
+      vipc_server_->send(yuv, &extra, false);
     } else {
       rError("camera[%d] failed to get frame: %lu", cam.type, segment_id);
     }
