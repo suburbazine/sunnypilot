@@ -19,7 +19,7 @@ from openpilot.common.hardware.comma.amplifier import Amplifier
 
 MODEM_STATE_PATH = "/dev/shm/modem"
 DISPLAY_KTHREAD_PREFIXES = ("crtc_commit:", "crtc_event:", "rot_commitq_", "rot_doneq_", "rot_fenceq_")
-UFS_HIBERN8_DELAY_PATH = "/sys/devices/platform/soc/1d84000.ufshc/hibern8_on_idle_delay_ms"
+UFS_HIBERN8_ENABLE_PATH = "/sys/devices/platform/soc/1d84000.ufshc/hibern8_on_idle_enable"
 UFS_CLKGATE_PERF_PATH = "/sys/devices/platform/soc/1d84000.ufshc/clkgate_delay_ms_perf"
 FSTRIM_STAMP_PATH = "/dev/shm/last_data_fstrim"
 
@@ -30,8 +30,11 @@ NetworkStrength = log.DeviceState.NetworkStrength
 def _write_if_exists(val: str, path: str) -> bool:
   if not os.path.exists(path):
     return False
-  sudo_write(val, path)
-  return True
+  try:
+    sudo_write(val, path)
+    return True
+  except OSError:
+    return False
 
 
 def _find_kthread_pids(prefixes: tuple[str, ...], proc_root: str = "/proc") -> list[int]:
@@ -415,9 +418,9 @@ class HardwareComma(HardwareBase):
       affine_irq(5, "fts_ts")
       affine_irq(5, "msm_drm")
       affine_kthreads("5", DISPLAY_KTHREAD_PREFIXES)
-      _write_if_exists("50", UFS_HIBERN8_DELAY_PATH)
+      _write_if_exists("0", UFS_HIBERN8_ENABLE_PATH)
     else:
-      _write_if_exists("1", UFS_HIBERN8_DELAY_PATH)
+      _write_if_exists("1", UFS_HIBERN8_ENABLE_PATH)
       _maybe_fstrim_data()
 
   def get_gpu_usage_percent(self):

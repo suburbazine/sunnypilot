@@ -44,7 +44,10 @@ class TestHardwareTuning(OpenpilotTestCase):
         self.assertTrue(hw._maybe_fstrim_data(stamp_path=stamp, min_interval_s=3600.0))
         self.assertEqual(popen.call_count, 2)
 
-  def test_write_if_exists_skips_missing_paths(self):
+  def test_write_if_exists_skips_missing_paths_and_catches_oserror(self):
     with mock.patch.object(hw, "sudo_write") as sw:
       self.assertFalse(hw._write_if_exists("1", "/nonexistent/path/for/test"))
       sw.assert_not_called()
+    with mock.patch("os.path.exists", return_value=True), \
+         mock.patch.object(hw, "sudo_write", side_effect=OSError(22, "Invalid argument")):
+      self.assertFalse(hw._write_if_exists("50", "/fake/sysfs/node"))
