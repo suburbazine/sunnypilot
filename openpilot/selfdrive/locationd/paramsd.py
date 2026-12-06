@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
+import math
 import os
+import time
 import numpy as np
 import capnp
 
@@ -10,8 +12,11 @@ from openpilot.common.params import Params
 from openpilot.common.realtime import config_realtime_process, DT_MDL
 from openpilot.selfdrive.locationd.models.car_kf import CarKalman, ObservationKind, States
 from openpilot.selfdrive.locationd.models.constants import GENERATED_DIR
-from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
+from openpilot.selfdrive.locationd.helpers import PoseCalibrator
 from openpilot.common.swaglog import cloudlog
+
+_ONE_DEG_RAD = float(np.radians(1))
+_TEN_DEG_RAD = float(np.radians(10.0))
 
 MAX_ANGLE_OFFSET_DELTA = 20 * DT_MDL  # Max 20 deg/s
 ROLL_MAX_DELTA = np.radians(20.0) * DT_MDL  # 20deg in 1 second is well within curvature limits
@@ -55,6 +60,9 @@ class VehicleParamsLearner:
     self.total_offset_valid = True
     self.roll_valid = True
 
+    self._vp_msg = messaging.new_message('vehicleParameters')
+    self._vp = self._vp_msg.vehicleParameters
+
     self.reset(None)
 
   def reset(self, t: float | None):
@@ -66,20 +74,19 @@ class VehicleParamsLearner:
   def handle_log(self, t: float, which: str, msg: capnp._DynamicStructReader):
     if which == 'deviceMotion':
       t = msg.timestamp * 1e-9
-      device_motion = Pose.from_device_motion(msg)
-      calibrated_pose = self.calibrator.build_calibrated_pose(device_motion)
-
-      yaw_rate, yaw_rate_std = calibrated_pose.angular_velocity.z, calibrated_pose.angular_velocity.z_std
-      yaw_rate_valid = msg.angularVelocityDevice.valid
+      ang_vel = msg.angularVelocityDevice
+      yaw_rate, yaw_rate_std = self.calibrator.calibrate_angular_velocity_z_with_std(ang_vel)
+      yaw_rate_valid = ang_vel.valid
       yaw_rate_valid = yaw_rate_valid and 0 < yaw_rate_std < 10  # rad/s
       yaw_rate_valid = yaw_rate_valid and abs(yaw_rate) < 1  # rad/s
       if not yaw_rate_valid:
         # This is done to bound the yaw rate estimate when localizer values are invalid or calibrating
-        yaw_rate, yaw_rate_std = 0.0, np.radians(10.0)
+        yaw_rate, yaw_rate_std = 0.0, _TEN_DEG_RAD
       self.observed_yaw_rate = yaw_rate
 
-      localizer_roll, localizer_roll_std = device_motion.orientation.x, device_motion.orientation.x_std
-      localizer_roll_std = np.radians(1) if np.isnan(localizer_roll_std) else localizer_roll_std
+      orient = msg.orientationNED
+      localizer_roll, localizer_roll_std = orient.x, orient.xStd
+      localizer_roll_std = _ONE_DEG_RAD if math.isnan(localizer_roll_std) else localizer_roll_std
       roll_valid = (localizer_roll_std < ROLL_STD_MAX) and (ROLL_MIN < localizer_roll < ROLL_MAX) and msg.sensorsOK
       if roll_valid:
         roll = localizer_roll
@@ -88,8 +95,10 @@ class VehicleParamsLearner:
       else:
         # This is done to bound the road roll estimate when localizer values are invalid
         roll = 0.0
-        roll_std = np.radians(10.0)
-      self.observed_roll = np.clip(roll, self.observed_roll - ROLL_MAX_DELTA, self.observed_roll + ROLL_MAX_DELTA)
+        roll_std = _TEN_DEG_RAD
+      roll_lo = self.observed_roll - ROLL_MAX_DELTA
+      roll_hi = self.observed_roll + ROLL_MAX_DELTA
+      self.observed_roll = roll_lo if roll < roll_lo else (roll_hi if roll > roll_hi else float(roll))
 
       if self.active:
         if msg.posenetOK:
@@ -155,11 +164,17 @@ class VehicleParamsLearner:
     self.total_offset_valid = check_valid_with_hysteresis(self.total_offset_valid, self.angle_offset, OFFSET_MAX, OFFSET_LOWERED_MAX)
     self.roll_valid = check_valid_with_hysteresis(self.roll_valid, self.roll, ROLL_MAX, ROLL_LOWERED_MAX)
 
-    msg = messaging.new_message('vehicleParameters')
+    if debug:
+      msg = messaging.new_message('vehicleParameters')
+      vehicleParameters = msg.vehicleParameters
+    else:
+      msg = self._vp_msg
+      if hasattr(msg, 'clear_write_flag'):
+        msg.clear_write_flag()
+      msg.logMonoTime = time.monotonic_ns()
+      vehicleParameters = self._vp
 
     msg.valid = valid
-
-    vehicleParameters = msg.vehicleParameters
     vehicleParameters.posenetValid = True
     vehicleParameters.sensorValid = sensors_valid
     vehicleParameters.steerRatio = float(x[States.STEER_RATIO].item())
@@ -268,6 +283,8 @@ def main():
       msg = learner.get_msg(sm.all_checks(), debug=DEBUG)
 
       msg_dat = msg.to_bytes()
+      if not DEBUG and hasattr(msg, 'clear_write_flag'):
+        msg.clear_write_flag()
       if sm.frame % 1200 == 0:  # once a minute
         params.put("LiveParametersV2", msg_dat)
 

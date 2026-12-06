@@ -24,6 +24,30 @@ CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 A_CRUISE_MIN = -0.5
 
 
+def _build_interp_matrix(x, xp) -> np.ndarray:
+  x_arr = np.asarray(x, dtype=np.float64)
+  xp_arr = np.asarray(xp, dtype=np.float64)
+  n_out = len(x_arr)
+  n_in = len(xp_arr)
+  mat = np.zeros((n_out, n_in), dtype=np.float64)
+  for i, xi in enumerate(x_arr):
+    if xi <= xp_arr[0]:
+      mat[i, 0] = 1.0
+    elif xi >= xp_arr[-1]:
+      mat[i, n_in - 1] = 1.0
+    else:
+      hi = int(np.searchsorted(xp_arr, xi, side='right'))
+      lo = hi - 1
+      w = (xi - xp_arr[lo]) / (xp_arr[hi] - xp_arr[lo])
+      mat[i, lo] = 1.0 - w
+      mat[i, hi] = w
+  return mat
+
+
+_MPC_TRAJ_MAT = _build_interp_matrix(CONTROL_N_T_IDX, T_IDXS_MPC)
+_MPC_J_MAT = _build_interp_matrix(CONTROL_N_T_IDX, T_IDXS_MPC[:-1])
+
+
 def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, a_target_prev, dt):
   target_accel = smooth_value(v_cruise - v_ego, a_cruise_prev, tau=1.0, dt=dt)
   if target_accel < A_CRUISE_MIN:
@@ -114,9 +138,9 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       self.mpc.set_cur_state(v_ego, CS.aEgo)
       self.mpc.update(None, sm['radarState'], personality=personality)
 
-    self.v_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, self.mpc.v_solution)
-    self.a_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, self.mpc.a_solution)
-    self.j_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC[:-1], self.mpc.j_solution)
+    np.dot(_MPC_TRAJ_MAT, self.mpc.v_solution, out=self.v_desired_trajectory)
+    np.dot(_MPC_TRAJ_MAT, self.mpc.a_solution, out=self.a_desired_trajectory)
+    np.dot(_MPC_J_MAT, self.mpc.j_solution, out=self.j_desired_trajectory)
 
     # TODO counter is only needed because radar is glitchy, remove once radar is gone
     self.fcw = self.mpc.crash_cnt > 2 and not standstill

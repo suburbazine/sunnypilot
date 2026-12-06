@@ -3,7 +3,7 @@ import os
 import numpy as np
 import capnp
 from collections import deque
-from functools import partial
+from functools import cache, partial
 
 import openpilot.cereal.messaging as messaging
 from openpilot.cereal import log
@@ -13,7 +13,7 @@ from openpilot.common.constants import CV
 from openpilot.common.params import Params
 from openpilot.common.realtime import config_realtime_process
 from openpilot.common.swaglog import cloudlog
-from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose, fft_next_good_size, parabolic_peak_interp
+from openpilot.selfdrive.locationd.helpers import PoseCalibrator, fft_next_good_size, parabolic_peak_interp
 from openpilot.sunnypilot.livedelay.lagd_toggle import LagdToggle
 
 BLOCK_SIZE = 100
@@ -41,12 +41,19 @@ SMOOTH_SIGMA = 1.0
 VERSION = 1  # bump this to invalidate old parameter caches
 
 
-def masked_symmetric_moving_average(x: np.ndarray, mask: np.ndarray, k: int, sigma: float) -> np.ndarray:
-  assert k >= 1 and k % 2 == 1, "k must be positive and odd"
+@cache
+def _gaussian_kernel(k: int, sigma: float) -> np.ndarray:
   pad = k // 2
   i = np.arange(k) - pad
   w = np.exp(-0.5 * (i / sigma) ** 2)
   w /= w.sum()
+  return w
+
+
+def masked_symmetric_moving_average(x: np.ndarray, mask: np.ndarray, k: int, sigma: float) -> np.ndarray:
+  assert k >= 1 and k % 2 == 1, "k must be positive and odd"
+  pad = k // 2
+  w = _gaussian_kernel(k, sigma)
   xp = np.pad(x * mask, pad, mode="edge")
   mp = np.pad(mask, pad, mode="edge")
   num = np.convolve(xp, w, mode="valid")
@@ -71,29 +78,30 @@ def masked_normalized_cross_correlation(expected_sig: np.ndarray, actual_sig: np
   rotated_expected_sig = expected_sig[::-1]
   rotated_mask = mask[::-1]
 
-  fft = partial(np.fft.fft, n=n)
+  rfft = partial(np.fft.rfft, n=n)
+  irfft = partial(np.fft.irfft, n=n)
 
-  actual_sig_fft = fft(actual_sig)
-  rotated_expected_sig_fft = fft(rotated_expected_sig)
-  actual_mask_fft = fft(mask.astype(np.float64))
-  rotated_mask_fft = fft(rotated_mask.astype(np.float64))
+  actual_sig_fft = rfft(actual_sig)
+  rotated_expected_sig_fft = rfft(rotated_expected_sig)
+  actual_mask_fft = rfft(mask.astype(np.float64))
+  rotated_mask_fft = rfft(rotated_mask.astype(np.float64))
 
-  number_overlap_masked_samples = np.fft.ifft(rotated_mask_fft * actual_mask_fft).real
+  number_overlap_masked_samples = irfft(rotated_mask_fft * actual_mask_fft)
   number_overlap_masked_samples[:] = np.round(number_overlap_masked_samples)
   number_overlap_masked_samples[:] = np.fmax(number_overlap_masked_samples, eps)
-  masked_correlated_actual_fft = np.fft.ifft(rotated_mask_fft * actual_sig_fft).real
-  masked_correlated_expected_fft = np.fft.ifft(actual_mask_fft * rotated_expected_sig_fft).real
+  masked_correlated_actual_fft = irfft(rotated_mask_fft * actual_sig_fft)
+  masked_correlated_expected_fft = irfft(actual_mask_fft * rotated_expected_sig_fft)
 
-  numerator = np.fft.ifft(rotated_expected_sig_fft * actual_sig_fft).real
+  numerator = irfft(rotated_expected_sig_fft * actual_sig_fft)
   numerator -= masked_correlated_actual_fft * masked_correlated_expected_fft / number_overlap_masked_samples
 
-  actual_squared_fft = fft(actual_sig ** 2)
-  actual_sig_denom = np.fft.ifft(rotated_mask_fft * actual_squared_fft).real
+  actual_squared_fft = rfft(actual_sig ** 2)
+  actual_sig_denom = irfft(rotated_mask_fft * actual_squared_fft)
   actual_sig_denom -= masked_correlated_actual_fft ** 2 / number_overlap_masked_samples
   actual_sig_denom[:] = np.fmax(actual_sig_denom, 0.0)
 
-  rotated_expected_squared_fft = fft(rotated_expected_sig ** 2)
-  expected_sig_denom = np.fft.ifft(actual_mask_fft * rotated_expected_squared_fft).real
+  rotated_expected_squared_fft = rfft(rotated_expected_sig ** 2)
+  expected_sig_denom = irfft(actual_mask_fft * rotated_expected_squared_fft)
   expected_sig_denom -= masked_correlated_expected_fft ** 2 / number_overlap_masked_samples
   expected_sig_denom[:] = np.fmax(expected_sig_denom, 0.0)
 
@@ -116,6 +124,7 @@ class Points:
     self.okay = deque[bool]([False] * num_points, maxlen=num_points)
     self.desired = deque[float]([0.0] * num_points, maxlen=num_points)
     self.actual = deque[float]([0.0] * num_points, maxlen=num_points)
+    self._num_okay = 0
 
   @property
   def num_points(self):
@@ -123,11 +132,20 @@ class Points:
 
   @property
   def num_okay(self):
-    return np.count_nonzero(self.okay)
+    return self._num_okay
 
   def update(self, t: float, desired: float, actual: float, okay: bool):
+    okay_bool = bool(okay)
+    maxlen = self.okay.maxlen
+    if maxlen is not None and maxlen > 0:
+      if len(self.okay) == maxlen and self.okay[0]:
+        self._num_okay -= 1
+      if okay_bool:
+        self._num_okay += 1
+    elif maxlen is None and okay_bool:
+      self._num_okay += 1
     self.times.append(t)
-    self.okay.append(okay)
+    self.okay.append(okay_bool)
     self.desired.append(desired)
     self.actual.append(actual)
 
@@ -268,11 +286,9 @@ class LateralLagEstimator:
     elif which == "extrinsicsCalibration":
       self.calibrator.feed_extrinsics_calibration(msg)
     elif which == "deviceMotion":
-      device_motion = Pose.from_device_motion(msg)
-      calibrated_pose = self.calibrator.build_calibrated_pose(device_motion)
-      self.yaw_rate = calibrated_pose.angular_velocity.yaw
-      self.yaw_rate_std = calibrated_pose.angular_velocity.yaw_std
-      self.pose_valid = msg.angularVelocityDevice.valid and msg.posenetOK and msg.inputsOK
+      ang_vel = msg.angularVelocityDevice
+      self.yaw_rate, self.yaw_rate_std = self.calibrator.calibrate_angular_velocity_z_with_std(ang_vel)
+      self.pose_valid = ang_vel.valid and msg.posenetOK and msg.inputsOK
     self.t = t
 
   def points_enough(self):
@@ -286,9 +302,10 @@ class LateralLagEstimator:
     la_actual_pose = self.yaw_rate * self.v_ego
 
     fast = self.v_ego > self.min_vego
-    turning = np.abs(self.yaw_rate) >= self.min_yr
-    sensors_valid = self.pose_valid and np.abs(self.yaw_rate) < MAX_YAW_RATE_SANITY_CHECK and self.yaw_rate_std < MAX_YAW_RATE_SANITY_CHECK
-    la_valid = np.abs(la_actual_pose) <= self.max_lat_accel and np.abs(la_desired - la_actual_pose) <= self.max_lat_accel_diff
+    abs_yaw_rate = abs(self.yaw_rate)
+    turning = abs_yaw_rate >= self.min_yr
+    sensors_valid = self.pose_valid and abs_yaw_rate < MAX_YAW_RATE_SANITY_CHECK and self.yaw_rate_std < MAX_YAW_RATE_SANITY_CHECK
+    la_valid = abs(la_actual_pose) <= self.max_lat_accel and abs(la_desired - la_actual_pose) <= self.max_lat_accel_diff
     calib_valid = self.calibrator.calib_valid
 
     if not self.lat_active:
@@ -300,9 +317,12 @@ class LateralLagEstimator:
     if not sensors_valid or not la_valid:
       self.last_pose_invalid_t = self.t
 
-    has_recovered = all( # wait for recovery after !lat_active, steering_pressed, steering_saturated, !sensors/la_valid
-      self.t - last_t >= self.min_recovery_buffer_sec
-      for last_t in [self.last_lat_inactive_t, self.last_steering_pressed_t, self.last_steering_saturated_t, self.last_pose_invalid_t]
+    buf = self.min_recovery_buffer_sec
+    has_recovered = (
+      self.t - self.last_lat_inactive_t >= buf and
+      self.t - self.last_steering_pressed_t >= buf and
+      self.t - self.last_steering_saturated_t >= buf and
+      self.t - self.last_pose_invalid_t >= buf
     )
     okay = self.lat_active and not self.steering_pressed and not self.steering_saturated and \
            fast and turning and has_recovered and calib_valid and sensors_valid and la_valid
@@ -310,21 +330,23 @@ class LateralLagEstimator:
     self.points.update(self.t, la_desired, la_actual_pose, okay)
 
   def update_estimate(self):
-    if not self.points_enough():
+    if not self.points_enough() or not self.points_valid():
       return
 
     times, desired, actual, okay = self.points.get()
     # check if there are any new valid data points since the last update
-    is_valid = self.points_valid() and (actual.max() - actual.min() >= MIN_LAT_ACCEL_RANGE)
+    if not (actual.max() - actual.min() >= MIN_LAT_ACCEL_RANGE):
+      return
     if self.last_estimate_t != 0 and times[0] <= self.last_estimate_t:
       new_values_start_idx = next(-i for i, t in enumerate(reversed(times)) if t <= self.last_estimate_t)
-      is_valid = is_valid and not (new_values_start_idx == 0 or not np.any(okay[new_values_start_idx:]))
+      if new_values_start_idx == 0 or not np.any(okay[new_values_start_idx:]):
+        return
 
     desired = masked_symmetric_moving_average(desired, okay, SMOOTH_K, SMOOTH_SIGMA)
     actual = masked_symmetric_moving_average(actual, okay, SMOOTH_K, SMOOTH_SIGMA)
 
     delay, corr, confidence = self.actuator_delay(desired, actual, okay, self.dt, MIN_LAG, MAX_LAG)
-    if corr < self.min_ncc or confidence < self.min_confidence or not is_valid:
+    if corr < self.min_ncc or confidence < self.min_confidence:
       return
 
     self.block_avg.update(delay)

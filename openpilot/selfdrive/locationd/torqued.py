@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import math
 import os
 import numpy as np
 from collections import deque, defaultdict
@@ -11,8 +12,8 @@ from openpilot.common.params import Params
 from openpilot.common.realtime import config_realtime_process, DT_MDL
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.swaglog import cloudlog
-from openpilot.selfdrive.locationd.helpers import PointBuckets, ParameterEstimator, PoseCalibrator, Pose
-from openpilot.sunnypilot.livedelay.helpers import get_lat_delay
+from openpilot.selfdrive.locationd.helpers import PointBuckets, ParameterEstimator, PoseCalibrator
+from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
 from openpilot.sunnypilot.selfdrive.locationd.torqued_ext import TorqueEstimatorExt
 
 HISTORY = 5  # secs
@@ -105,6 +106,9 @@ class TorqueEstimator(ParameterEstimator, TorqueEstimatorExt):
     # try to restore cached params
     params = Params()
     self.params = params
+    self._lagd_toggle = params.get_bool("LagdToggle")
+    self._lagd_value_cache = float(params.get("LagdValueCache", return_default=True))
+    self._last_lag_param_t = -float('inf')
     params_cache = params.get("CarParamsPrevRoute")
     torque_cache = params.get("LiveTorqueParameters")
     if params_cache is not None and torque_cache is not None:
@@ -145,6 +149,9 @@ class TorqueEstimator(ParameterEstimator, TorqueEstimatorExt):
     self.resets += 1.0
     self.decay = MIN_FILTER_DECAY
     self.raw_points = defaultdict(lambda: deque(maxlen=self.hist_len))
+    self._last_lat_inactive_t = -float('inf')
+    self._steer_override_active = False
+    self._steer_override_cleared_t = -float('inf')
     self.filtered_points = TorqueBuckets(x_bounds=STEER_BUCKET_BOUNDS,
                                          min_points=self.min_bucket_points,
                                          min_points_total=self.min_points_total,
@@ -174,45 +181,51 @@ class TorqueEstimator(ParameterEstimator, TorqueEstimatorExt):
 
   def handle_log(self, t, which, msg):
     if which == "carControl":
-      self.raw_points["carControl_t"].append(t + self.lag)
-      self.raw_points["lat_active"].append(msg.latActive)
+      if not msg.latActive:
+        self._last_lat_inactive_t = t + self.lag
     elif which == "carOutput":
       self.raw_points["carOutput_t"].append(t + self.lag)
       self.raw_points["steer_torque"].append(-msg.actuatorsOutput.torque)
     elif which == "carState":
-      self.raw_points["carState_t"].append(t + self.lag)
+      t_lagged = t + self.lag
+      self.raw_points["carState_t"].append(t_lagged)
       # TODO: check if high aEgo affects resulting lateral accel
       self.raw_points["vego"].append(msg.vEgo)
-      self.raw_points["steer_override"].append(msg.steeringPressed)
+      if msg.steeringPressed:
+        self._steer_override_active = True
+        self._steer_override_cleared_t = float('inf')
+      elif self._steer_override_active:
+        self._steer_override_active = False
+        self._steer_override_cleared_t = t_lagged
     elif which == "extrinsicsCalibration":
       self.calibrator.feed_extrinsics_calibration(msg)
     elif which == "lateralDelay":
-      self.lag = get_lat_delay(self.params, msg.lateralDelay)
+      if abs(t - self._last_lag_param_t) >= PARAMS_UPDATE_PERIOD:
+        self._last_lag_param_t = t
+        self._lagd_toggle = self.params.get_bool("LagdToggle")
+        if not self._lagd_toggle:
+          self._lagd_value_cache = float(self.params.get("LagdValueCache", return_default=True))
+      self.lag = msg.lateralDelay if self._lagd_toggle else self._lagd_value_cache
     # calculate lateral accel from past steering torque
     elif which == "deviceMotion":
       is_valid = msg.angularVelocityDevice.valid and msg.orientationNED.valid and msg.inputsOK and msg.sensorsOK and msg.posenetOK
       if len(self.raw_points['steer_torque']) == self.hist_len and is_valid:
         t = msg.timestamp * 1e-9
-        device_motion = Pose.from_device_motion(msg)
-        calibrated_pose = self.calibrator.build_calibrated_pose(device_motion)
-        angular_velocity_calibrated = calibrated_pose.angular_velocity
+        # check lat active and no steer override over [t - MIN_ENGAGE_BUFFER, t + lag]
+        window_start = t - MIN_ENGAGE_BUFFER
+        if window_start > self._last_lat_inactive_t and window_start >= self._steer_override_cleared_t:
+          vego = np.interp(t, self.raw_points['carState_t'], self.raw_points['vego'])
+          if vego > MIN_VEL:
+            steer = np.interp(t, self.raw_points['carOutput_t'], self.raw_points['steer_torque']).item()
+            if abs(steer) > STEER_MIN_THRESHOLD:
+              yaw_rate = self.calibrator.calibrate_angular_velocity_z(msg.angularVelocityDevice)
+              roll = msg.orientationNED.x
+              lateral_acc = (vego * yaw_rate) - (math.sin(roll) * ACCELERATION_DUE_TO_GRAVITY)
+              if abs(lateral_acc) <= LAT_ACC_THRESHOLD:
+                self.filtered_points.add_point(steer, lateral_acc)
 
-        yaw_rate = angular_velocity_calibrated.yaw
-        roll = device_motion.orientation.roll
-        # check lat active up to now (without lag compensation)
-        lat_active = np.interp(np.arange(t - MIN_ENGAGE_BUFFER, t + self.lag, DT_MDL),
-                               self.raw_points['carControl_t'], self.raw_points['lat_active']).astype(bool)
-        steer_override = np.interp(np.arange(t - MIN_ENGAGE_BUFFER, t + self.lag, DT_MDL),
-                                   self.raw_points['carState_t'], self.raw_points['steer_override']).astype(bool)
-        vego = np.interp(t, self.raw_points['carState_t'], self.raw_points['vego'])
-        steer = np.interp(t, self.raw_points['carOutput_t'], self.raw_points['steer_torque']).item()
-        lateral_acc = (vego * yaw_rate) - (np.sin(roll) * ACCELERATION_DUE_TO_GRAVITY).item()
-        if all(lat_active) and not any(steer_override) and (vego > MIN_VEL) and (abs(steer) > STEER_MIN_THRESHOLD):
-          if abs(lateral_acc) <= LAT_ACC_THRESHOLD:
-            self.filtered_points.add_point(steer, lateral_acc)
-
-          if self.track_all_points:
-            self.all_torque_points.append([steer, lateral_acc])
+              if self.track_all_points:
+                self.all_torque_points.append([steer, lateral_acc])
 
   def get_msg(self, valid=True, with_points=False):
     msg = messaging.new_message('lateralTorqueParameters')
@@ -275,12 +288,18 @@ def main():
 
     # 4Hz driven by deviceMotion
     if sm.frame % 5 == 0:
-      pm.send('lateralTorqueParameters', estimator.get_msg(valid=sm.all_checks(), with_points=DEBUG))
+      msg = estimator.get_msg(valid=sm.all_checks(), with_points=DEBUG)
+      msg_bytes = msg.to_bytes()
+      pm.send('lateralTorqueParameters', msg_bytes)
 
-    # Cache points every 60 seconds while onroad
-    if sm.frame % 240 == 0:
-      msg = estimator.get_msg(valid=sm.all_checks(), with_points=True)
-      params.put("LiveTorqueParameters", msg.to_bytes())
+      # Cache points every 60 seconds while onroad
+      if sm.frame % 240 == 0:
+        if not DEBUG:
+          if hasattr(msg, 'clear_write_flag'):
+            msg.clear_write_flag()
+          msg.lateralTorqueParameters.points = estimator.filtered_points.get_points()[:, [0, 2]].tolist()
+          msg_bytes = msg.to_bytes()
+        params.put("LiveTorqueParameters", msg_bytes)
 
 
 if __name__ == "__main__":

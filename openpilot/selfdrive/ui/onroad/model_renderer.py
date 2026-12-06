@@ -6,6 +6,7 @@ from opendbc.car.structs import car
 from dataclasses import dataclass, field
 from openpilot.common.params import Params
 from openpilot.selfdrive.locationd.calibrationd import HEIGHT_INIT
+from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.polygon import draw_polygon, Gradient
 from openpilot.system.ui.widgets import Widget
@@ -15,6 +16,9 @@ from openpilot.selfdrive.ui.sunnypilot.onroad.model_renderer import ChevronMetri
 CLIP_MARGIN = 500
 MIN_DRAW_DISTANCE = 10.0
 MAX_DRAW_DISTANCE = 100.0
+_IDX_N = ModelConstants.IDX_N
+_X_IDXS_F32 = np.array(ModelConstants.X_IDXS, dtype=np.float32)
+_ZERO_DRAW_OFFSET = np.zeros(2, dtype=np.float32)
 
 STOCK_PATH_GRADIENT = Gradient(
   start=(0.0, 1.0),
@@ -60,9 +64,17 @@ class ModelRenderer(Widget, ChevronMetrics, ModelRendererSP):
     self._road_edges = [ModelPoints() for _ in range(2)]
     self._acceleration_x = np.empty((0,), dtype=np.float32)
 
+    # Preallocated 3D raw-point scratch buffers (lane lines & road edges share constant X_IDXS)
+    self._path_raw_buf = np.empty((_IDX_N, 3), dtype=np.float32)
+    self._lane_line_raw_bufs = [np.empty((_IDX_N, 3), dtype=np.float32) for _ in range(4)]
+    self._road_edge_raw_bufs = [np.empty((_IDX_N, 3), dtype=np.float32) for _ in range(2)]
+    for buf in (*self._lane_line_raw_bufs, *self._road_edge_raw_bufs):
+      buf[:, 0] = _X_IDXS_F32
+
     # Transform matrix (3x3 for car space to screen space)
     self._car_space_transform = np.zeros((3, 3), dtype=np.float32)
     self._transform_dirty = True
+    self._path_dirty = False
     self._clip_region = rl.Rectangle(0, 0, 0, 0)
 
     self._path_gradient = Gradient(
@@ -82,7 +94,7 @@ class ModelRenderer(Widget, ChevronMetrics, ModelRendererSP):
     self._transform_dirty = True
 
   def _draw_offset(self) -> np.ndarray:
-    return np.zeros(2, dtype=np.float32)
+    return _ZERO_DRAW_OFFSET
 
   def _render(self, rect: rl.Rectangle):
     sm = ui_state.sm
@@ -115,7 +127,11 @@ class ModelRenderer(Widget, ChevronMetrics, ModelRendererSP):
 
     # Update model data when needed
     model_updated = sm.updated['modelV2']
-    if model_updated or sm.updated['radarState'] or self._transform_dirty:
+    radar_updated = sm.updated['radarState']
+    blendful_updated = sm.updated['modelDataV2SP']
+    lanes_dirty = model_updated or self._transform_dirty
+    path_dirty = lanes_dirty or radar_updated or self._path_dirty
+    if path_dirty or blendful_updated:
       if model_updated:
         self._update_raw_points(model)
 
@@ -123,10 +139,17 @@ class ModelRenderer(Widget, ChevronMetrics, ModelRendererSP):
       if path_x_array.size == 0:
         return
 
-      self._update_model(lead_one, path_x_array)
-      if render_lead_indicator:
+      self._update_model(
+        lead_one,
+        path_x_array,
+        update_lanes=lanes_dirty,
+        update_blendful=lanes_dirty or blendful_updated,
+        update_path=path_dirty,
+      )
+      if render_lead_indicator and (lanes_dirty or radar_updated):
         self._update_leads(radar_state, path_x_array)
       self._transform_dirty = False
+      self._path_dirty = False
 
     # Draw elements
     self._draw_lane_lines()
@@ -139,17 +162,89 @@ class ModelRenderer(Widget, ChevronMetrics, ModelRendererSP):
 
   def _update_raw_points(self, model):
     """Update raw 3D points from model data"""
-    self._path.raw_points = np.array([model.position.x, np.array(model.position.y) + self._camera_offset, model.position.z], dtype=np.float32).T
+    cam_off = self._camera_offset
+
+    pos = model.position
+    pos_x = pos.x
+    n_pos = len(pos_x)
+    if n_pos == _IDX_N:
+      buf = self._path_raw_buf
+      buf[:, 0] = pos_x
+      buf[:, 1] = pos.y
+      if cam_off != 0.0:
+        buf[:, 1] += cam_off
+      buf[:, 2] = pos.z
+      self._path.raw_points = buf
+    elif n_pos == 0:
+      self._path.raw_points = np.empty((0, 3), dtype=np.float32)
+    else:
+      buf = np.empty((n_pos, 3), dtype=np.float32)
+      buf[:, 0] = pos_x
+      buf[:, 1] = pos.y
+      if cam_off != 0.0:
+        buf[:, 1] += cam_off
+      buf[:, 2] = pos.z
+      self._path.raw_points = buf
 
     for i, lane_line in enumerate(model.laneLines):
-      self._lane_lines[i].raw_points = np.array([lane_line.x, np.array(lane_line.y) + self._camera_offset, lane_line.z], dtype=np.float32).T
+      ll_y = lane_line.y
+      n_ll = len(ll_y)
+      if n_ll == _IDX_N:
+        buf = self._lane_line_raw_bufs[i]
+        buf[:, 1] = ll_y
+        if cam_off != 0.0:
+          buf[:, 1] += cam_off
+        buf[:, 2] = lane_line.z
+        self._lane_lines[i].raw_points = buf
+      elif n_ll == 0:
+        self._lane_lines[i].raw_points = np.empty((0, 3), dtype=np.float32)
+      else:
+        buf = np.empty((n_ll, 3), dtype=np.float32)
+        buf[:, 0] = lane_line.x
+        buf[:, 1] = ll_y
+        if cam_off != 0.0:
+          buf[:, 1] += cam_off
+        buf[:, 2] = lane_line.z
+        self._lane_lines[i].raw_points = buf
 
     for i, road_edge in enumerate(model.roadEdges):
-      self._road_edges[i].raw_points = np.array([road_edge.x, np.array(road_edge.y) + self._camera_offset, road_edge.z], dtype=np.float32).T
+      re_y = road_edge.y
+      n_re = len(re_y)
+      if n_re == _IDX_N:
+        buf = self._road_edge_raw_bufs[i]
+        buf[:, 1] = re_y
+        if cam_off != 0.0:
+          buf[:, 1] += cam_off
+        buf[:, 2] = road_edge.z
+        self._road_edges[i].raw_points = buf
+      elif n_re == 0:
+        self._road_edges[i].raw_points = np.empty((0, 3), dtype=np.float32)
+      else:
+        buf = np.empty((n_re, 3), dtype=np.float32)
+        buf[:, 0] = road_edge.x
+        buf[:, 1] = re_y
+        if cam_off != 0.0:
+          buf[:, 1] += cam_off
+        buf[:, 2] = road_edge.z
+        self._road_edges[i].raw_points = buf
 
-    self._lane_line_probs = np.array(model.laneLineProbs, dtype=np.float32)
-    self._road_edge_stds = np.array(model.roadEdgeStds, dtype=np.float32)
-    self._acceleration_x = np.array(model.acceleration.x, dtype=np.float32)
+    lane_line_probs = model.laneLineProbs
+    if len(lane_line_probs) == len(self._lane_line_probs):
+      self._lane_line_probs[:] = lane_line_probs
+    else:
+      self._lane_line_probs = np.array(lane_line_probs, dtype=np.float32)
+
+    road_edge_stds = model.roadEdgeStds
+    if len(road_edge_stds) == len(self._road_edge_stds):
+      self._road_edge_stds[:] = road_edge_stds
+    else:
+      self._road_edge_stds = np.array(road_edge_stds, dtype=np.float32)
+
+    accel_x = model.acceleration.x
+    if len(accel_x) == len(self._acceleration_x):
+      self._acceleration_x[:] = accel_x
+    else:
+      self._acceleration_x = np.array(accel_x, dtype=np.float32)
 
   def _update_leads(self, radar_state, path_x_array):
     """Update positions of lead vehicles"""
@@ -167,26 +262,43 @@ class ModelRenderer(Widget, ChevronMetrics, ModelRendererSP):
         if point:
           self._lead_vehicles[i] = self._update_lead_vehicle(d_rel, v_rel, point, self._rect)
 
-  def _update_model(self, lead, path_x_array):
+  def _update_model(self, lead, path_x_array, update_lanes: bool = True, update_blendful: bool | None = None, update_path: bool = True):
     """Update model visualization data based on model message"""
-    max_distance = np.clip(path_x_array[-1], MIN_DRAW_DISTANCE, MAX_DRAW_DISTANCE)
-    max_idx = self._get_path_length_idx(self._lane_lines[0].raw_points[:, 0], max_distance)
+    if update_blendful is None:
+      update_blendful = update_lanes
 
-    # Update lane lines using raw points
-    for i, lane_line in enumerate(self._lane_lines):
-      lane_line.projected_points = self._map_line_to_polygon(
-        lane_line.raw_points, self.LANE_LINE_WIDTHS[i] * self._lane_line_probs[i], 0.0, max_idx, max_distance
-      )
+    max_distance = float(path_x_array[-1])
+    if max_distance < MIN_DRAW_DISTANCE:
+      max_distance = MIN_DRAW_DISTANCE
+    elif max_distance > MAX_DRAW_DISTANCE:
+      max_distance = MAX_DRAW_DISTANCE
 
-    # Update road edges using raw points
-    for road_edge in self._road_edges:
-      road_edge.projected_points = self._map_line_to_polygon(road_edge.raw_points, self.ROAD_EDGE_WIDTH, 0.0, max_idx, max_distance)
-    self.blendful.update(self, max_idx, max_distance)
+    if update_lanes or update_blendful:
+      lane_max_idx = self._get_path_length_idx(self._lane_lines[0].raw_points[:, 0], max_distance)
+      if update_lanes:
+        # Update lane lines using raw points
+        for i, lane_line in enumerate(self._lane_lines):
+          lane_line.projected_points = self._map_line_to_polygon(
+            lane_line.raw_points, self.LANE_LINE_WIDTHS[i] * self._lane_line_probs[i], 0.0, lane_max_idx, max_distance
+          )
+
+        # Update road edges using raw points
+        for road_edge in self._road_edges:
+          road_edge.projected_points = self._map_line_to_polygon(road_edge.raw_points, self.ROAD_EDGE_WIDTH, 0.0, lane_max_idx, max_distance)
+      if update_blendful:
+        self.blendful.update(self, lane_max_idx, max_distance)
+
+    if not update_path:
+      return
 
     # Update path using raw points
     if lead and lead.present:
       lead_d = lead.dRel * 2.0
-      max_distance = np.clip(lead_d - min(lead_d * 0.35, 10.0), 0.0, max_distance)
+      lead_max = lead_d - min(lead_d * 0.35, 10.0)
+      if lead_max < 0.0:
+        max_distance = 0.0
+      elif lead_max < max_distance:
+        max_distance = lead_max
 
     max_idx = self._get_path_length_idx(path_x_array, max_distance)
     self._path.projected_points = self._map_line_to_polygon(
@@ -199,8 +311,13 @@ class ModelRenderer(Widget, ChevronMetrics, ModelRendererSP):
     if not self._longitudinal_control:
       return
 
-    path_pts = self._path.projected_points + self._draw_offset()
+    path_pts = self._path.projected_points
     max_len = min(len(path_pts) // 2, len(self._acceleration_x))
+    offset_y = float(self._draw_offset()[1])
+    rect_y = self._rect.y
+    rect_h = self._rect.height
+    rect_y_max = rect_y + rect_h
+    accel_x = self._acceleration_x
 
     segment_colors = []
     gradient_stops = []
@@ -208,20 +325,32 @@ class ModelRenderer(Widget, ChevronMetrics, ModelRendererSP):
     i = 0
     while i < max_len:
       # Some points (screen space) are out of frame (rect space)
-      track_y = path_pts[i][1]
-      if track_y < self._rect.y or track_y > (self._rect.y + self._rect.height):
+      track_y = float(path_pts[i, 1]) + offset_y
+      if track_y < rect_y or track_y > rect_y_max:
         i += 1
         continue
 
       # Calculate color based on acceleration (0 is bottom, 1 is top)
-      lin_grad_point = 1 - (track_y - self._rect.y) / self._rect.height
+      lin_grad_point = 1.0 - (track_y - rect_y) / rect_h
 
       # speed up: 120, slow down: 0
-      path_hue = np.clip(60 + self._acceleration_x[i] * 35, 0, 120)
+      ax = float(accel_x[i])
+      path_hue = 60.0 + ax * 35.0
+      if path_hue < 0.0:
+        path_hue = 0.0
+      elif path_hue > 120.0:
+        path_hue = 120.0
 
-      saturation = min(abs(self._acceleration_x[i] * 1.5), 1)
-      lightness = np.interp(saturation, [0.0, 1.0], [0.95, 0.62])
-      alpha = np.interp(lin_grad_point, [0.75 / 2.0, 0.75], [0.4, 0.0])
+      saturation = abs(ax * 1.5)
+      if saturation > 1.0:
+        saturation = 1.0
+      lightness = 0.95 + saturation * (0.62 - 0.95)
+      if lin_grad_point <= 0.375:
+        alpha = 0.4
+      elif lin_grad_point >= 0.75:
+        alpha = 0.0
+      else:
+        alpha = 0.4 + (lin_grad_point - 0.375) * (-0.4 / 0.375)
 
       # Use HSL to RGB conversion
       color = self._hsla_to_color(path_hue / 360.0, saturation, lightness, alpha)
@@ -270,7 +399,8 @@ class ModelRenderer(Widget, ChevronMetrics, ModelRendererSP):
       if lane_line.projected_points.size == 0:
         continue
 
-      alpha = np.clip(self._lane_line_probs[i], 0.0, 0.7)
+      p = float(self._lane_line_probs[i])
+      alpha = 0.0 if p < 0.0 else (0.7 if p > 0.7 else p)
       color = rl.Color(255, 255, 255, int(alpha * 255))
       draw_polygon(self._rect, lane_line.projected_points, color)
 
@@ -278,7 +408,8 @@ class ModelRenderer(Widget, ChevronMetrics, ModelRendererSP):
       if road_edge.projected_points.size == 0:
         continue
 
-      alpha = np.clip(1.0 - self._road_edge_stds[i], 0.0, 1.0)
+      v = 1.0 - float(self._road_edge_stds[i])
+      alpha = 0.0 if v < 0.0 else (1.0 if v > 1.0 else v)
       color = rl.Color(255, 0, 0, int(alpha * 255))
       draw_polygon(self._rect, road_edge.projected_points, color)
 

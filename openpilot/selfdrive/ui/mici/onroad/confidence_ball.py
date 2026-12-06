@@ -38,18 +38,32 @@ class ConfidenceBall(Widget, ConfidenceBallSP):
     self._alpha_filter = FirstOrderFilter(1.0, 0.05, 1 / gui_app.target_fps)
     self._status = StatusFade(0.1)
     self._hidden = False
+    self._max_brake_disengage_prob = 1.0
+    self._max_steer_override_prob = 1.0
+    self._predictions_initialized = False
 
   def set_hidden(self, hidden: bool):
     self._hidden = hidden
 
   def _update_state(self):
     # rests at the bottom while disengaged
-    predictions = ui_state.sm['modelV2'].meta.disengagePredictions
-    if ui_state.status in (UIStatus.LAT_ONLY, UIStatus.LONG_ONLY):
-      self._confidence_filter.update(1 - max(self.get_animate_status_probs() or [1]))
+    if ui_state.sm.updated['modelV2'] or not self._predictions_initialized:
+      self._predictions_initialized = True
+      predictions = ui_state.sm['modelV2'].meta.disengagePredictions
+      brake_probs = predictions.brakeDisengageProbs
+      steer_probs = predictions.steerOverrideProbs
+      self._max_brake_disengage_prob = max(brake_probs) if len(brake_probs) else 1.0
+      self._max_steer_override_prob = max(steer_probs) if len(steer_probs) else 1.0
+
+    status = ui_state.status
+    if status == UIStatus.LAT_ONLY:
+      self._confidence_filter.update(1.0 - self._max_steer_override_prob)
+    elif status == UIStatus.LONG_ONLY:
+      self._confidence_filter.update(1.0 - self._max_brake_disengage_prob)
+    elif status == UIStatus.DISENGAGED:
+      self._confidence_filter.update(0.0)
     else:
-      self._confidence_filter.update(ui_state.status != UIStatus.DISENGAGED and
-                                     (1 - max(predictions.brakeDisengageProbs or [1])) * (1 - max(predictions.steerOverrideProbs or [1])))
+      self._confidence_filter.update((1.0 - self._max_brake_disengage_prob) * (1.0 - self._max_steer_override_prob))
 
   def _render(self, _):
     alpha = self._alpha_filter.update(0.0 if self._hidden else 1.0)

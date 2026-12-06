@@ -122,6 +122,7 @@ class Calibrator:
     self.idx = 0
     self.block_idx = 0
     self.v_ego = 0.0
+    self._status_dirty = True
 
     if smooth_from is None:
       self.old_rpy = RPY_INIT
@@ -137,6 +138,7 @@ class Calibrator:
     return before_current + after_current
 
   def update_status(self) -> None:
+    self._status_dirty = False
     valid_idxs = self.get_valid_idxs()
     if valid_idxs:
       self.wide_from_device_euler = np.mean(self.wide_from_device_eulers[valid_idxs], axis=0)
@@ -233,7 +235,8 @@ class Calibrator:
       self.valid_blocks = max(self.block_idx, self.valid_blocks)
       self.block_idx = self.block_idx % INPUTS_WANTED
 
-    self.update_status()
+    if self.idx == 0 or self._status_dirty:
+      self.update_status()
 
     return new_rpy
 

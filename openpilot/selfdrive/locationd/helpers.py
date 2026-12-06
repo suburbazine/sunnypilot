@@ -1,3 +1,4 @@
+import math
 import numpy as np
 from collections.abc import Sequence
 from typing import Any
@@ -157,7 +158,41 @@ class Pose:
 class PoseCalibrator:
   def __init__(self):
     self.calib_valid = False
+    self._r20 = 0.0
+    self._r21 = 0.0
+    self._r22 = 1.0
+    self._r20_sq = 0.0
+    self._r21_sq = 0.0
+    self._r22_sq = 1.0
     self.calib_from_device = np.eye(3)
+
+  @property
+  def calib_from_device(self) -> np.ndarray:
+    return self._calib_from_device
+
+  @calib_from_device.setter
+  def calib_from_device(self, mat: np.ndarray) -> None:
+    self._calib_from_device = mat
+    r20 = float(mat[2, 0])
+    r21 = float(mat[2, 1])
+    r22 = float(mat[2, 2])
+    self._r20 = r20
+    self._r21 = r21
+    self._r22 = r22
+    self._r20_sq = r20 * r20
+    self._r21_sq = r21 * r21
+    self._r22_sq = r22 * r22
+
+  def calibrate_angular_velocity_z(self, angular_velocity_device) -> float:
+    return self._r20 * angular_velocity_device.x + self._r21 * angular_velocity_device.y + self._r22 * angular_velocity_device.z
+
+  def calibrate_angular_velocity_z_with_std(self, angular_velocity_device) -> tuple[float, float]:
+    wz = self._r20 * angular_velocity_device.x + self._r21 * angular_velocity_device.y + self._r22 * angular_velocity_device.z
+    sx = angular_velocity_device.xStd
+    sy = angular_velocity_device.yStd
+    sz = angular_velocity_device.zStd
+    wz_std = math.sqrt(self._r20_sq * sx * sx + self._r21_sq * sy * sy + self._r22_sq * sz * sz)
+    return wz, wz_std
 
   def _transform_calib_from_device(self, meas: Measurement):
     new_xyz = self.calib_from_device @ meas.xyz

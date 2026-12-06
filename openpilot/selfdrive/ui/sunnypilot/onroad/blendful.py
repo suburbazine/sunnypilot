@@ -42,9 +42,15 @@ class BlendfulRenderer:
         self._trust_display.update(self._trust)
 
     left, right = renderer._lane_lines[1].raw_points, renderer._lane_lines[2].raw_points
-    stds = list(ui_state.sm['modelV2'].laneLineStds)
-    if self._alpha.x < 0.01 or len(left) == 0 or len(right) != len(left) or len(stds) < 3:
-      self._center_points = np.empty((0, 2), dtype=np.float32)
+    if self._alpha.x < 0.01 or len(left) == 0 or len(right) != len(left):
+      if self._center_points.size:
+        self._center_points = np.empty((0, 2), dtype=np.float32)
+      return
+
+    stds = ui_state.sm['modelV2'].laneLineStds
+    if len(stds) < 3:
+      if self._center_points.size:
+        self._center_points = np.empty((0, 2), dtype=np.float32)
       return
 
     l_prob, r_prob = blendful.blendfulLeftProb, blendful.blendfulRightProb
@@ -64,7 +70,8 @@ class BlendfulRenderer:
       return
     if self._center_points.size and self._trust > 0.05:
       points = self._center_points + (rect.x, rect.y) if self._rect_relative else self._center_points
-      draw_polygon(rect, points, self._color(BLENDFUL_COLOR, np.clip(self._trust, 0.2, 1.0) * 255))
+      trust_alpha = 0.2 if self._trust < 0.2 else (1.0 if self._trust > 1.0 else self._trust)
+      draw_polygon(rect, points, self._color(BLENDFUL_COLOR, trust_alpha * 255))
     if self._center_points.size and self._readout:
       self._draw_readout(rect)
 

@@ -82,7 +82,7 @@ class SmartCruiseControlVision:
       self.enabled = self.params.get_bool("SmartCruiseControlVision")
 
   def _update_calculations(self, sm: messaging.SubMaster) -> None:
-    if not self.long_enabled:
+    if not self.long_enabled or not self.enabled:
       return
 
     model_v2 = sm['modelV2']
@@ -93,15 +93,34 @@ class SmartCruiseControlVision:
     self.current_lat_acc = (v_ego * v_ego) * abs(sm['controlsState'].curvature)
 
     # get the 97th percentile lat accel from the model (exact match to np.percentile(..., 97))
-    predicted_lat_accels = sorted(abs(r) * v for r, v in zip(rates, vels, strict=True))
-    n = len(predicted_lat_accels)
+    n = len(rates)
     idx = (n - 1) * 0.97
     lo = int(idx)
     hi = lo + 1
-    if hi < n:
-      self.max_pred_lat_acc = predicted_lat_accels[lo] + (idx - lo) * (predicted_lat_accels[hi] - predicted_lat_accels[lo])
+    if n >= 2 and lo == n - 2 and hi == n - 1:
+      max1 = -math.inf
+      max2 = -math.inf
+      has_nan = False
+      for r, v in zip(rates, vels, strict=True):
+        val = abs(r) * v
+        if val >= max1:
+          max2 = max1
+          max1 = val
+        elif val > max2:
+          max2 = val
+        elif val != val:
+          has_nan = True
+      if has_nan:
+        predicted_lat_accels = sorted(abs(r) * v for r, v in zip(rates, vels, strict=True))
+        self.max_pred_lat_acc = predicted_lat_accels[lo] + (idx - lo) * (predicted_lat_accels[hi] - predicted_lat_accels[lo])
+      else:
+        self.max_pred_lat_acc = max2 + (idx - lo) * (max1 - max2)
     else:
-      self.max_pred_lat_acc = float(predicted_lat_accels[lo])
+      predicted_lat_accels = sorted(abs(r) * v for r, v in zip(rates, vels, strict=True))
+      if hi < n:
+        self.max_pred_lat_acc = predicted_lat_accels[lo] + (idx - lo) * (predicted_lat_accels[hi] - predicted_lat_accels[lo])
+      else:
+        self.max_pred_lat_acc = float(predicted_lat_accels[lo])
 
     # get the maximum curve based on the current velocity
     v_safe = v_ego if v_ego > 0.1 else 0.1  # ensure a value greater than 0 for calculations

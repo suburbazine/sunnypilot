@@ -58,11 +58,11 @@ class StopPoint:
     self.edges = [FirstOrderFilter(y, 0.2, 1 / gui_app.target_fps, initialized=False) for y in LANE_EDGES]
     self.fade_filter = FirstOrderFilter(0.0, 0.1, 1 / gui_app.target_fps)
 
-  def update(self, model, model_updated: bool, v_ego: float, lead_distances: list[float]) -> bool:
+  def update(self, model, model_updated: bool, v_ego: float, lead_distances: list[float], pos_x: np.ndarray | None = None) -> bool:
     # the stop point is fixed on the road, so move it with the car between model frames
     self.d = max(self.d - v_ego / gui_app.target_fps, 0.0)
     if model_updated:
-      self.planned_d = self._get_planned_stop(model)
+      self.planned_d = self._get_planned_stop(model, pos_x)
       if self.planned_d is not None:
         self.d = self.d + 0.3 * (self.planned_d - self.d) if self.visible else self.planned_d
 
@@ -77,13 +77,20 @@ class StopPoint:
     return self.visible
 
   @staticmethod
-  def _get_planned_stop(model) -> float | None:
-    vx, px = np.array(model.velocity.x), np.array(model.position.x)
+  def _get_planned_stop(model, pos_x: np.ndarray | None = None) -> float | None:
+    vx = np.asarray(model.velocity.x)
+    px = pos_x if pos_x is not None else np.asarray(model.position.x)
     stopped = np.flatnonzero(vx < STOP_SPEED)
     if not stopped.size or len(vx) != len(px):
       return None
-    i = stopped[0]
-    return 0.0 if i == 0 else float(np.interp(STOP_SPEED, vx[[i, i - 1]], px[[i, i - 1]]))
+    i = int(stopped[0])
+    if i == 0:
+      return 0.0
+    vx_i = float(vx[i])
+    vx_prev = float(vx[i - 1])
+    px_i = float(px[i])
+    px_prev = float(px[i - 1])
+    return px_i + (STOP_SPEED - vx_i) / (vx_prev - vx_i) * (px_prev - px_i)
 
 
 def hysteresis(x: float, state: bool, on: float, off: float) -> bool:
@@ -104,10 +111,16 @@ class ModelRenderer(BaseModelRenderer, ModelRendererSP):
     self._status = StatusFade(0.1)
     self._visible = 0.0
     self._available_filter = FirstOrderFilter(0.0, 0.1, 1 / gui_app.target_fps)
+    self._cached_draw_offset = np.zeros(2, dtype=np.float32)
 
   def _draw_offset(self) -> np.ndarray:
     # car space transform maps to rect-origin space
-    return np.array([self._rect.x, self._rect.y], dtype=np.float32)
+    off = self._cached_draw_offset
+    x, y = self._rect.x, self._rect.y
+    if off[0] != x or off[1] != y:
+      off[0] = x
+      off[1] = y
+    return off
 
   def _render(self, rect: rl.Rectangle):
     sm = ui_state.sm
@@ -138,7 +151,7 @@ class ModelRenderer(BaseModelRenderer, ModelRendererSP):
     # while disengaged, lane lines fade out and the path narrows to half width and turns black
     self._visible = 1 - self._status.weight(UIStatus.DISENGAGED)
     if abs((path_half_width := 0.45 * (1 + self._visible)) - self._path_half_width) > 1e-3:
-      self._path_half_width, self._transform_dirty = path_half_width, True
+      self._path_half_width, self._path_dirty = path_half_width, True
     # the black path and lead bars hide while openpilot is unavailable, e.g. calibrating or dashcam mode
     available = openpilot_available()
     self._available_filter.update(available)
@@ -150,7 +163,11 @@ class ModelRenderer(BaseModelRenderer, ModelRendererSP):
 
     # Update model data when needed
     model_updated = sm.updated['modelV2']
-    if model_updated or sm.updated['radarState'] or self._transform_dirty:
+    radar_updated = sm.updated['radarState']
+    blendful_updated = sm.updated['modelDataV2SP']
+    lanes_dirty = model_updated or self._transform_dirty
+    path_dirty = lanes_dirty or radar_updated or self._path_dirty
+    if path_dirty or blendful_updated:
       if model_updated:
         self._update_raw_points(model)
 
@@ -158,8 +175,15 @@ class ModelRenderer(BaseModelRenderer, ModelRendererSP):
       if path_x_array.size == 0:
         return
 
-      self._update_model(lead_one, path_x_array)
+      self._update_model(
+        lead_one,
+        path_x_array,
+        update_lanes=lanes_dirty,
+        update_blendful=lanes_dirty or blendful_updated,
+        update_path=path_dirty,
+      )
       self._transform_dirty = False
+      self._path_dirty = False
 
     if self._visible > 1e-2:
       self._draw_lane_lines()
@@ -200,7 +224,7 @@ class ModelRenderer(BaseModelRenderer, ModelRendererSP):
 
     # the radar is at the front of the car, which is what stops at the planned stop
     lead_distances = [d_rel for present, d_rel, _ in leads if present]
-    planning_stop = self._stop_point.update(sm['modelV2'], sm.updated['modelV2'], sm['carState'].vEgo, lead_distances)
+    planning_stop = self._stop_point.update(sm['modelV2'], sm.updated['modelV2'], sm['carState'].vEgo, lead_distances, lane[:, 0])
     d_stop = self._stop_point.d + RADAR_TO_CAMERA
     visible = available and planning_stop and d_stop < MAX_DRAW_DISTANCE and len(lane) > 0
     # brighter than a lead bar to tell them apart
@@ -230,19 +254,20 @@ class ModelRenderer(BaseModelRenderer, ModelRendererSP):
     return bar.astype(np.float32)
 
   def _get_ll_color(self, prob: float, adjacent: bool, left: bool):
-    alpha = np.clip(prob, 0.0, 0.7) * self._visible
+    alpha = (0.0 if prob < 0.0 else (0.7 if prob > 0.7 else prob)) * self._visible
     if adjacent:
       _base_color = self._status.color(LANE_LINE_COLORS)
       color = rl.Color(_base_color.r, _base_color.g, _base_color.b, int(alpha * 255))
 
       # turn adjacent lls orange if torque is high
       torque = self._torque_filter.x
-      high_torque = abs(torque) > 0.6
-      if high_torque and (left == (torque > 0)):
+      abs_torque = abs(torque)
+      if abs_torque > 0.6 and (left == (torque > 0)):
+        blend_w = 1.0 if abs_torque >= 0.8 else (abs_torque - 0.6) / 0.2
         color = blend_colors(
           color,
           rl.Color(255, 115, 0, int(alpha * 255)),  # orange
-          np.interp(abs(torque), [0.6, 0.8], [0.0, 1.0])
+          blend_w
         )
     else:
       color = rl.Color(255, 255, 255, int(alpha * 255))
