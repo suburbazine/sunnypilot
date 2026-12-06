@@ -54,7 +54,7 @@ FCW_IDXS = T_IDXS < 5.0
 T_DIFFS = np.diff(T_IDXS, prepend=[0.])
 _A_CHANGE_DECAY = tuple(float(np.interp(T_IDXS[i], [0.0, 1.0, 2.0], [1.0, 1.0, 0.0])) for i in range(N))
 COMFORT_BRAKE = 2.5
-STOP_DISTANCE = 6.0
+STOP_DISTANCE = 8.0
 MIN_X_LEAD_FACTOR = 0.5
 
 # model/radar fusion

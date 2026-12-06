@@ -5,7 +5,13 @@ from openpilot.cereal import log
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost, get_accel_boost
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl, LongCtrlState
-from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import get_T_FOLLOW, get_jerk_factor
+from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import (
+  LEAD_DANGER_FACTOR,
+  STOP_DISTANCE,
+  get_T_FOLLOW,
+  get_jerk_factor,
+  get_safe_obstacle_distance,
+)
 from openpilot.selfdrive.controls.lib.longitudinal_planner import (
   get_cruise_accel,
   get_personality_dynamics,
@@ -112,3 +118,10 @@ class TestLongitudinalTune(OpenpilotTestCase):
     for _ in range(50):
       lc.update(True, cs, 0.0, False, (-3.5, 2.0))
     assert lc.pid.i == 0.0
+
+  def test_stop_distance_exceeds_full_car_length(self):
+    # Target stop distance (8.0 m) and danger-zone floor (6.0 m) leave > 1 full Stinger length (4.83 m)
+    assert STOP_DISTANCE == 8.0
+    assert STOP_DISTANCE * LEAD_DANGER_FACTOR >= 6.0
+    for personality in (LP.aggressive, LP.standard, LP.relaxed):
+      assert get_safe_obstacle_distance(0.0, get_T_FOLLOW(personality)) == STOP_DISTANCE
