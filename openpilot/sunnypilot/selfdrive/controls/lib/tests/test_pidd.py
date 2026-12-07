@@ -99,7 +99,8 @@ class TestPidd(OpenpilotTestCase):
   def test_output_within_steer_max(self):
     CI = setup_car(HYUNDAI.KIA_NIRO_EV)
     controller = make_controller(CI)
-    controller.pid.update = lambda *args, **kwargs: controller.steer_max
+    controller.pid = SimpleNamespace(p=0.0, i=0.0, f=0.0, reset=lambda: None,
+                                     update=lambda *args, **kwargs: controller.steer_max)
     CS = car.CarState.new_message(vEgo=8.0)
     out = drive(controller, CS, VehicleModel(CI.CP), [2.0 * math.sin(2 * math.pi * 2.5 * i * DT_CTRL) for i in range(500)])
     assert max(abs(x) for x in out) <= controller.steer_max
@@ -137,7 +138,7 @@ class TestPidd(OpenpilotTestCase):
     VM = VehicleModel(CI.CP)
     params = log.VehicleParameters.new_message()
     pose = Pose.from_device_motion(generate_deviceMotion().deviceMotion)
-    CS = car.CarState.new_message(vEgo=20.0, steeringAngleDeg=0.0)
+    CS = car.CarState.new_message(vEgo=20.0, steeringAngleDeg=3.0)
     reusable_log = log.ControlsState.LateralPIDState.new_message()
 
     # Active tick populates pid_log in-place with non-zero P output
