@@ -79,3 +79,109 @@ class TestDeleter(UploaderTestCase):
 
     assert deleter.deleter_step() == (True, None)
     assert f_path.exists(), "File deleted when locked"
+
+  def test_offload_to_external_excludes_dcam_keeps_ecam_fcam_logs(self, tmp_path):
+    ext_root = tmp_path / "external_realdata"
+    ext_root.mkdir()
+    stale_tmp = ext_root / f"{deleter.EXTERNAL_TMP_PREFIX}stale_seg"
+    stale_tmp.mkdir()
+    (stale_tmp / "partial.bin").write_bytes(b"stale")
+
+    seg = self.seg_format.format(0)
+    self.make_file_with_data(seg, "dcamera.hevc")
+    self.make_file_with_data(seg, "ecamera.hevc")
+    self.make_file_with_data(seg, "fcamera.hevc")
+    self.make_file_with_data(seg, "qcamera.ts")
+    self.make_file_with_data(seg, "rlog.zst")
+    self.make_file_with_data(seg, "qlog.zst")
+
+    block_size = 4096
+    ext_free = Stats(f_bavail=(20 * 1024 * 1024 * 1024) // block_size, f_blocks=(100 * 1024 * 1024 * 1024) // block_size, f_frsize=block_size)
+
+    def statvfs_by_path(path):
+      return ext_free if str(path) == str(ext_root) else self.fake_stats
+
+    with (
+      mock.patch.object(deleter.Paths, "log_root_external", return_value=str(ext_root)),
+      mock.patch.dict("openpilot.system.loggerd.config.PATH_DICT", {"external": str(ext_root)}),
+      mock.patch.object(Path, "is_mount", return_value=True),
+      mock.patch.object(deleter.os, "statvfs", side_effect=statvfs_by_path),
+    ):
+      out_of_space, handled = deleter.deleter_step()
+
+    assert out_of_space and handled is not None
+    assert not (Path(deleter.Paths.log_root()) / seg).exists()
+    assert not stale_tmp.exists()
+
+    offloaded = ext_root / seg
+    assert offloaded.is_dir()
+    kept = sorted(p.name for p in offloaded.iterdir())
+    assert kept == ["ecamera.hevc", "fcamera.hevc", "qcamera.ts", "qlog.zst", "rlog.zst"]
+    assert not (offloaded / "dcamera.hevc").exists()
+
+  def test_offload_external_rotation_skips_lost_and_found(self, tmp_path):
+    ext_root = tmp_path / "external_realdata"
+    ext_root.mkdir()
+    (ext_root / "lost+found").mkdir()
+    old_seg2 = ext_root / self.seg_format.format(2)
+    old_seg10 = ext_root / self.seg_format.format(10)
+    old_seg2.mkdir()
+    old_seg10.mkdir()
+    (old_seg2 / "rlog.zst").write_bytes(b"old2")
+    (old_seg10 / "rlog.zst").write_bytes(b"old10")
+
+    new_seg = self.seg_format2.format(0)
+    self.make_file_with_data(new_seg, "ecamera.hevc")
+    self.make_file_with_data(new_seg, "dcamera.hevc")
+
+    block_size = 4096
+    ext_full = Stats(f_bavail=0, f_blocks=100, f_frsize=block_size)
+    ext_ok = Stats(f_bavail=(20 * 1024 * 1024 * 1024) // block_size, f_blocks=(100 * 1024 * 1024 * 1024) // block_size, f_frsize=block_size)
+    ext_calls = {"n": 0}
+
+    def statvfs_by_path(path):
+      if str(path) == str(ext_root):
+        ext_calls["n"] += 1
+        # First check (bytes + percent) sees full; after deleting oldest seg2, sees space free
+        return ext_full if ext_calls["n"] <= 2 else ext_ok
+      return self.fake_stats
+
+    with (
+      mock.patch.object(deleter.Paths, "log_root_external", return_value=str(ext_root)),
+      mock.patch.dict("openpilot.system.loggerd.config.PATH_DICT", {"external": str(ext_root)}),
+      mock.patch.object(Path, "is_mount", return_value=True),
+      mock.patch.object(deleter.os, "statvfs", side_effect=statvfs_by_path),
+    ):
+      out_of_space, handled = deleter.deleter_step()
+
+    assert out_of_space and handled is not None
+    assert (ext_root / "lost+found").is_dir(), "lost+found must never be deleted"
+    assert not old_seg2.exists(), "Chronologically oldest external segment (--2) should be rotated before --10"
+    assert old_seg10.exists()
+    assert (ext_root / new_seg / "ecamera.hevc").exists()
+    assert not (ext_root / new_seg / "dcamera.hevc").exists()
+
+  def test_offload_error_cleans_tmp_and_falls_back_to_delete(self, tmp_path):
+    ext_root = tmp_path / "external_realdata"
+    ext_root.mkdir()
+    seg = self.seg_format.format(0)
+    self.make_file_with_data(seg, "fcamera.hevc")
+
+    block_size = 4096
+    ext_free = Stats(f_bavail=(20 * 1024 * 1024 * 1024) // block_size, f_blocks=(100 * 1024 * 1024 * 1024) // block_size, f_frsize=block_size)
+
+    def statvfs_by_path(path):
+      return ext_free if str(path) == str(ext_root) else self.fake_stats
+
+    with (
+      mock.patch.object(deleter.Paths, "log_root_external", return_value=str(ext_root)),
+      mock.patch.dict("openpilot.system.loggerd.config.PATH_DICT", {"external": str(ext_root)}),
+      mock.patch.object(Path, "is_mount", return_value=True),
+      mock.patch.object(deleter.os, "statvfs", side_effect=statvfs_by_path),
+      mock.patch.object(deleter, "_copy_file_synced", side_effect=OSError("USB disconnected")),
+    ):
+      out_of_space, handled = deleter.deleter_step()
+
+    assert out_of_space and handled is not None
+    assert not (Path(deleter.Paths.log_root()) / seg).exists()
+    assert not any(p.name.startswith(deleter.EXTERNAL_TMP_PREFIX) for p in ext_root.iterdir())
