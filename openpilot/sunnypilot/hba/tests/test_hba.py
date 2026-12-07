@@ -1,0 +1,280 @@
+import tempfile
+import time
+import unittest
+from pathlib import Path
+import numpy as np
+
+from openpilot.sunnypilot.hba.controller import HbaController, HbaInputs, HbaMode, HbaReason
+from openpilot.sunnypilot.hba.detector import HbaVisionDetector
+from openpilot.sunnypilot.hba.ipc import (
+  CMD_HIGH_BEAM,
+  CMD_LOW_BEAM,
+  CMD_PASSTHROUGH,
+  read_hba_car_state,
+  read_hba_cmd,
+  write_hba_car_state,
+  write_hba_cmd,
+)
+from opendbc.car.hyundai.hba_ipc import (
+  read_hba_override as opendbc_read_hba_override,
+  write_hba_car_state as opendbc_write_hba_car_state,
+)
+
+
+def _blank_night_yuv(h: int = 380, w: int = 672, bg_y: int = 6):
+  y = np.full((h, w), bg_y, dtype=np.uint8)
+  u = np.full((h, w), 128, dtype=np.uint8)
+  v = np.full((h, w), 128, dtype=np.uint8)
+  return y, u, v
+
+
+def _draw_blob(y, u, v, cx_norm: float, cy_norm: float, rx: int, ry: int, y_val: int, u_val: int = 128, v_val: int = 128):
+  h, w = y.shape
+  cx, cy = int(cx_norm * w), int(cy_norm * h)
+  y0, y1 = max(0, cy - ry), min(h, cy + ry + 1)
+  x0, x1 = max(0, cx - rx), min(w, cx + rx + 1)
+  y[y0:y1, x0:x1] = y_val
+  u[y0:y1, x0:x1] = u_val
+  v[y0:y1, x0:x1] = v_val
+
+
+class TestHba(unittest.TestCase):
+  def test_ipc_binary_compat_between_openpilot_and_opendbc(self):
+    with tempfile.TemporaryDirectory() as td:
+      car_p = str(Path(td) / "car_state")
+      cmd_p = str(Path(td) / "cmd")
+
+      opendbc_write_hba_car_state(True, True, False, False, 1, 1, path=car_p)
+      cs = read_hba_car_state(path=car_p)
+      self.assertIsNotNone(cs)
+      self.assertTrue(cs.hba_control_mode)
+      self.assertTrue(cs.headlamp_low)
+      self.assertFalse(cs.headlamp_high)
+      self.assertEqual(cs.stock_hba_state, 1)
+      self.assertEqual(cs.stock_hba_lamp, 1)
+
+      write_hba_cmd(CMD_HIGH_BEAM, int(HbaMode.SUPPLEMENT), int(HbaReason.OVERRIDE_FALSE_DIP), 0.95, path=cmd_p)
+      self.assertEqual(opendbc_read_hba_override(path=cmd_p), 2)
+
+      # Stale command must fail-safe to None (stock passthrough)
+      write_hba_cmd(CMD_HIGH_BEAM, int(HbaMode.SUPPLEMENT), 0, 1.0, path=cmd_p, mono_time=time.monotonic() - 2.0)
+      self.assertIsNone(opendbc_read_hba_override(path=cmd_p))
+      self.assertIsNone(read_hba_cmd(path=cmd_p))
+
+      # OFF mode must fail-safe to None
+      write_hba_cmd(CMD_LOW_BEAM, int(HbaMode.OFF), 0, 1.0, path=cmd_p)
+      self.assertIsNone(opendbc_read_hba_override(path=cmd_p))
+
+  def test_detector_detects_oncoming_headlight_pair_immediately(self):
+    det = HbaVisionDetector()
+    y, u, v = _blank_night_yuv()
+    # Two oncoming headlights in left lane just below horizon
+    _draw_blob(y, u, v, 0.44, 0.52, 4, 3, 250, 128, 128)
+    _draw_blob(y, u, v, 0.48, 0.52, 4, 3, 250, 128, 128)
+    res = det.analyze_yuv(y, u, v, high_conversion_gain=True, exposure_pct=13.0)
+    self.assertTrue(res.oncoming_vehicle)
+    self.assertFalse(res.taillight_vehicle)
+
+  def test_detector_detects_single_motorcycle_headlight_in_corridor(self):
+    det = HbaVisionDetector()
+    y, u, v = _blank_night_yuv()
+    _draw_blob(y, u, v, 0.46, 0.51, 2, 2, 220, 128, 128)
+    res1 = det.analyze_yuv(y, u, v, high_conversion_gain=True, exposure_pct=13.0)
+    # Frame 1 marks ambiguous corridor light (immediately defers to stock if stock dims)
+    self.assertTrue(res1.ambiguous_corridor_light)
+    # Frame 2 confirms persistent corridor motorcycle headlight -> instant oncoming_vehicle
+    res2 = det.analyze_yuv(y, u, v, high_conversion_gain=True, exposure_pct=13.0)
+    self.assertTrue(res2.oncoming_vehicle)
+
+  def test_detector_detects_red_taillights_directly_in_nv12(self):
+    det = HbaVisionDetector()
+    y, u, v = _blank_night_yuv()
+    # Dim red taillights ahead in ego lane (moderate Y=115, high Cr=188, low Cb=96)
+    _draw_blob(y, u, v, 0.49, 0.52, 3, 2, 115, 96, 188)
+    _draw_blob(y, u, v, 0.52, 0.52, 3, 2, 115, 96, 188)
+    res = det.analyze_yuv(y, u, v, high_conversion_gain=True, exposure_pct=13.0)
+    self.assertTrue(res.taillight_vehicle)
+    self.assertFalse(res.oncoming_vehicle)
+
+  def test_detector_ignores_yellow_diamond_sign_and_right_shoulder_white_sign(self):
+    det = HbaVisionDetector()
+    y, u, v = _blank_night_yuv()
+    # Yellow diamond warning sign on right shoulder (low U=78, warm V=150)
+    _draw_blob(y, u, v, 0.56, 0.49, 5, 5, 240, 78, 150)
+    # Elevated white rectangular highway sign on right shoulder (above horizon, right of lane)
+    _draw_blob(y, u, v, 0.64, 0.46, 7, 9, 250, 128, 128)
+    # Distant porch light far right
+    _draw_blob(y, u, v, 0.72, 0.49, 3, 3, 235, 118, 138)
+    res = det.analyze_yuv(y, u, v, high_conversion_gain=True, exposure_pct=13.0, high_beam_currently_on=True)
+    self.assertFalse(res.oncoming_vehicle)
+    self.assertFalse(res.taillight_vehicle)
+    self.assertFalse(res.ambiguous_corridor_light)
+    self.assertTrue(res.is_dark_road)
+    self.assertGreaterEqual(res.noncar_light_count, 3)
+
+  def test_detector_flags_urban_streetlight_corridor(self):
+    det = HbaVisionDetector()
+    y, u, v = _blank_night_yuv(bg_y=14)
+    # Four overhead streetlights high above horizon
+    for cx, cy in ((0.28, 0.35), (0.42, 0.40), (0.58, 0.41), (0.74, 0.36)):
+      _draw_blob(y, u, v, cx, cy, 4, 4, 245, 108, 142)
+    res = det.analyze_yuv(y, u, v, high_conversion_gain=True, exposure_pct=8.0)
+    self.assertTrue(res.urban_lit)
+    self.assertFalse(res.is_dark_road)
+    self.assertGreaterEqual(res.overhead_light_count, 4)
+
+  def test_controller_vetoes_lead_and_holds_anti_flicker(self):
+    det = HbaVisionDetector()
+    y, u, v = _blank_night_yuv()
+    dark_clear = det.analyze_yuv(y, u, v, high_conversion_gain=True, exposure_pct=13.0)
+    ctrl = HbaController(mode=HbaMode.SUPPLEMENT)
+
+    # Stock wants HIGH, road is dark and clear, speed 45 mph -> HIGH
+    out = ctrl.update(HbaInputs(10.0, 20.0, 0.0, True, True, False, False, 2, False, 999.0, dark_clear))
+    self.assertEqual(out.desired_state, CMD_HIGH_BEAM)
+    self.assertEqual(out.reason, HbaReason.STOCK_HIGH_OK)
+
+    # Chronos detects lead car at 160m (even though stock HBA still says 2!) -> instant 0ms LOW
+    out = ctrl.update(HbaInputs(10.1, 20.0, 0.0, True, True, True, False, 2, True, 160.0, dark_clear))
+    self.assertEqual(out.desired_state, CMD_LOW_BEAM)
+    self.assertEqual(out.reason, HbaReason.LEAD_VEHICLE)
+
+    # Lead clears 1.0s later -> still held LOW by anti-flicker timer (2.0s hold)
+    out = ctrl.update(HbaInputs(11.1, 20.0, 0.0, True, True, False, False, 2, False, 999.0, dark_clear))
+    self.assertEqual(out.desired_state, CMD_LOW_BEAM)
+    self.assertEqual(out.reason, HbaReason.TRAFFIC_HOLD)
+
+    # After hold expires (12.2s) -> cleanly back to HIGH
+    out = ctrl.update(HbaInputs(12.2, 20.0, 0.0, True, True, False, False, 2, False, 999.0, dark_clear))
+    self.assertEqual(out.desired_state, CMD_HIGH_BEAM)
+
+  def test_controller_overrides_stock_false_dip_for_signs_but_dims_instantly_on_oncoming(self):
+    det = HbaVisionDetector()
+    y_sign, u_sign, v_sign = _blank_night_yuv()
+    _draw_blob(y_sign, u_sign, v_sign, 0.58, 0.48, 5, 5, 240, 78, 150)  # yellow diamond sign
+    vis_sign = det.analyze_yuv(y_sign, u_sign, v_sign, high_conversion_gain=True, exposure_pct=13.0, high_beam_currently_on=True)
+
+    ctrl = HbaController(mode=HbaMode.SUPPLEMENT)
+    # High beams are ON at 50 mph
+    out = ctrl.update(HbaInputs(20.0, 22.0, 0.0, True, True, True, False, 2, False, 999.0, vis_sign))
+    self.assertEqual(out.desired_state, CMD_HIGH_BEAM)
+
+    # Stock HBA falsely dips to 1 because of the yellow sign -> our controller overrides & keeps HIGH!
+    for dt in (0.1, 0.5, 1.0, 2.0):
+      out = ctrl.update(HbaInputs(20.0 + dt, 22.0, 0.0, True, True, True, False, 1, False, 999.0, vis_sign))
+      self.assertEqual(out.desired_state, CMD_HIGH_BEAM)
+      self.assertEqual(out.reason, HbaReason.OVERRIDE_FALSE_DIP)
+
+    # Now an oncoming car crests the hill -> INSTANT 0ms drop to LOW!
+    y_car, u_car, v_car = _blank_night_yuv()
+    _draw_blob(y_car, u_car, v_car, 0.44, 0.51, 4, 3, 250, 128, 128)
+    _draw_blob(y_car, u_car, v_car, 0.48, 0.51, 4, 3, 250, 128, 128)
+    vis_car = det.analyze_yuv(y_car, u_car, v_car, high_conversion_gain=True, exposure_pct=13.0, high_beam_currently_on=True)
+    out = ctrl.update(HbaInputs(22.1, 22.0, 0.0, True, True, True, False, 1, False, 999.0, vis_car))
+    self.assertEqual(out.desired_state, CMD_LOW_BEAM)
+    self.assertEqual(out.reason, HbaReason.VISION_ONCOMING)
+
+  def test_controller_stalk_and_manual_override(self):
+    ctrl = HbaController(mode=HbaMode.SUPPLEMENT)
+    # Stalk not in Auto HBA -> always passthrough
+    out = ctrl.update(HbaInputs(1.0, 22.0, 0.0, False, True, False, False, 1, False, 999.0, None))
+    self.assertEqual(out.desired_state, CMD_PASSTHROUGH)
+    self.assertEqual(out.reason, HbaReason.STALK_INACTIVE)
+
+    # Driver pulls manual high-beam/flash stalk -> always passthrough
+    out = ctrl.update(HbaInputs(1.1, 22.0, 0.0, True, True, True, True, 1, True, 20.0, None))
+    self.assertEqual(out.desired_state, CMD_PASSTHROUGH)
+    self.assertEqual(out.reason, HbaReason.MANUAL_OVERRIDE)
+
+  def test_detector_calibration_matches_vp_from_ke(self):
+    from openpilot.common.transformations.camera import DEVICE_CAMERAS, get_view_frame_from_calib_frame, vp_from_ke
+    nr = DEVICE_CAMERAS[("mici", "os04c10")].narrow_road
+    det = HbaVisionDetector(focal_norm_x=nr.focal_length / nr.width, focal_norm_y=nr.focal_length / nr.height)
+    y, u, v = _blank_night_yuv()
+    for pitch, yaw in ((0.03, -0.04), (-0.00786, -0.03059), (-0.02, 0.025)):
+      res = det.analyze_yuv(y, u, v, pitch_rad=pitch, yaw_rad=yaw)
+      vp = vp_from_ke(nr.intrinsics @ get_view_frame_from_calib_frame(0.0, pitch, yaw, 1.22))
+      self.assertAlmostEqual(res.corridor_center_x, vp[0] / nr.width, places=4)
+      self.assertAlmostEqual(res.horizon_y, vp[1] / nr.height, places=4)
+
+  def test_detector_rejects_tall_chevron_and_fog_line_reflection(self):
+    det = HbaVisionDetector()
+    y, u, v = _blank_night_yuv()
+    # Tall sharp-edged retroreflective white chevron sign right of center (ang_ar > 1.2, dark ring)
+    _draw_blob(y, u, v, 0.54, 0.50, 2, 5, 252, 126, 129)
+    # Own high beams lighting close white painted fog line at dy=+0.11 (dim peak_y=200, small)
+    _draw_blob(y, u, v, 0.56, 0.61, 1, 1, 200, 120, 128)
+    for _ in range(3):
+      res = det.analyze_yuv(y, u, v, high_conversion_gain=True, exposure_pct=13.0, high_beam_currently_on=True)
+    self.assertFalse(res.oncoming_vehicle)
+    self.assertFalse(res.taillight_vehicle)
+    self.assertTrue(res.is_dark_road)
+
+  def test_detector_flags_high_overhead_sodium_boulevard_and_blocks_override(self):
+    det = HbaVisionDetector()
+    y, u, v = _blank_night_yuv(bg_y=12)
+    # Two high overhead orange sodium streetlamps receding down a lit boulevard
+    _draw_blob(y, u, v, 0.35, 0.33, 2, 2, 240, 104, 148)
+    _draw_blob(y, u, v, 0.42, 0.39, 2, 2, 232, 108, 146)
+    res = det.analyze_yuv(y, u, v, high_conversion_gain=True, exposure_pct=13.0)
+    self.assertTrue(res.urban_lit)
+    self.assertFalse(res.is_dark_road)
+
+    ctrl = HbaController(mode=HbaMode.SUPPLEMENT)
+    out = ctrl.update(HbaInputs(10.0, 20.0, 0.0, True, True, False, False, 1, False, 999.0, res))
+    self.assertEqual(out.desired_state, CMD_LOW_BEAM)
+    self.assertEqual(out.reason, HbaReason.URBAN_LIT)
+
+  def test_hbad_submaster_extractors_do_not_use_in_operator(self):
+    # cereal.messaging.SubMaster defines __getitem__ without __contains__; ensure helpers use .data.get()
+    from types import SimpleNamespace
+    from openpilot.sunnypilot.hba.hbad import _extract_curvature, _extract_lead, _extract_urban_map_flag
+
+    class FakeSubMaster:
+      def __init__(self, data):
+        self.data = data
+
+      def __getitem__(self, key):
+        return self.data[key]
+
+    sm = FakeSubMaster({
+      "radarState": SimpleNamespace(
+        leadOne=SimpleNamespace(present=True, dRel=125.0),
+        leadTwo=SimpleNamespace(present=False, dRel=0.0),
+      ),
+      "modelV2": SimpleNamespace(
+        leadsV3=[SimpleNamespace(prob=0.8, x=[110.0])],
+        position=SimpleNamespace(x=[float(i * 3) for i in range(20)], y=[-2.0 if i == 14 else 0.0 for i in range(20)]),
+      ),
+      "liveMapDataSP": SimpleNamespace(speedLimitValid=True, speedLimit=10.0),
+    })
+    found, dist = _extract_lead(sm)
+    self.assertTrue(found)
+    self.assertAlmostEqual(dist, 110.0)
+    # Left curve (y < 0 in device frame) -> positive curvature
+    self.assertGreater(_extract_curvature(sm), 0.0)
+    self.assertTrue(_extract_urban_map_flag(sm))
+
+  def test_extract_half_res_yuv_with_stride_padding(self):
+    from types import SimpleNamespace
+    from openpilot.sunnypilot.hba.hbad import _extract_half_res_yuv
+
+    # Simulate Qualcomm ION NV12 buffer: 1344x760 with stride=1408, uv_offset=1408*768, exact UV tail
+    w, h, stride, uv_offset = 1344, 760, 1408, 1408 * 768
+    raw = bytearray(uv_offset + stride * (h // 2))
+    # Fill Y=200 at (row=20, col=40), U=90, V=180 at UV row=10, col pair 40..41
+    raw[20 * stride + 40] = 200
+    raw[uv_offset + 10 * stride + 40] = 90
+    raw[uv_offset + 10 * stride + 41] = 180
+    buf = SimpleNamespace(width=w, height=h, stride=stride, uv_offset=uv_offset, data=memoryview(raw))
+    y_h, u_h, v_h = _extract_half_res_yuv(buf)
+    self.assertEqual(y_h.shape, (h // 2, w // 2))
+    self.assertEqual(u_h.shape, (h // 2, w // 2))
+    self.assertEqual(v_h.shape, (h // 2, w // 2))
+    self.assertEqual(int(y_h[10, 20]), 200)
+    self.assertEqual(int(u_h[10, 20]), 90)
+    self.assertEqual(int(v_h[10, 20]), 180)
+
+
+if __name__ == "__main__":
+  unittest.main()

@@ -103,6 +103,9 @@ def mando_ecs_enabled(started: bool, params: Params, CP: car.CarParams) -> bool:
 def mando_ecs_voice_enabled(started: bool, params: Params, CP: car.CarParams) -> bool:
   return started and not CP.notCar and params.get_bool("MandoEcsEnabled") and params.get_bool("MandoEcsVoiceEnabled")
 
+def hbad_enabled(started: bool, params: Params, CP: car.CarParams) -> bool:
+  return started and not CP.notCar and CP.brand == "hyundai"
+
 _MAPD_CMD = (
   f"GOMAXPROCS=2 taskset -c 0-3 nice -n 10 {MAPD_PATH} > /dev/null 2>&1"
   if COMMA_HARDWARE
@@ -197,6 +200,7 @@ procs += [
   PythonProcess("gps_fuser", "openpilot.sunnypilot.selfdrive.locationd.gps_fuser", only_onroad),
   PythonProcess("mando_ecsd", "openpilot.sunnypilot.mando_ecs.mando_ecsd", mando_ecs_enabled),
   PythonProcess("ecs_voiced", "openpilot.sunnypilot.mando_ecs.ecs_voiced", mando_ecs_voice_enabled),
+  PythonProcess("hbad", "openpilot.sunnypilot.hba.hbad", hbad_enabled),
 ]
 
 if os.path.exists("../../sunnypilot/sunnylink/uploader.py"):

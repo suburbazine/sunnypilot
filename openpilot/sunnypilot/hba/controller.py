@@ -1,0 +1,238 @@
+"""Asymmetric-safety High Beam Assist (HBA) fusion state machine.
+
+Fuses:
+  - Stock MFC HBA decision (LKAS11 CF_Lkas_HbaSysState)
+  - BCM stalk & headlamp interlock (CGW1 CF_Gway_HBAControlMode, HeadLampLow, HLpHighSw)
+  - Lead vehicles from Chronos (modelV2.leadsV3) & radarState
+  - Real-time NV12 vision detector (oncoming headlights, taillights, urban/streetlights, signs)
+  - Vehicle speed, steering angle, and optional OSM road context
+
+Safety invariants:
+  1. Never activates unless stalk is in Auto HBA mode and low beams are on (BCM also hardware-interlocks this).
+  2. Instant 0 ms dim on any oncoming vehicle, taillight, lead vehicle, or manual stalk override.
+  3. Minimum low-beam hold after traffic clears prevents strobing drivers on rolling/twisty roads.
+  4. Overrides stock HBA's false dips (signs/porch lights) ONLY when the road is genuinely dark
+     and vision+leads confirm zero oncoming/taillight/ambiguous lights in the road corridor.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import IntEnum
+
+from openpilot.sunnypilot.hba.detector import VisionDetection
+from openpilot.sunnypilot.hba.ipc import CMD_HIGH_BEAM, CMD_LOW_BEAM, CMD_PASSTHROUGH
+
+# Speed hysteresis (m/s): enables above ~25 mph, holds down to ~18 mph on rural curves
+SPEED_ENABLE_MS = 11.2
+SPEED_DISABLE_MS = 8.0
+
+# Lead-vehicle veto range (m)
+LEAD_VETO_DIST_M = 220.0
+LEAD_CLEAR_HOLD_S = 2.0
+
+# Anti-flicker timing (seconds)
+TRAFFIC_CLEAR_HOLD_S = 2.5       # Hold low beams after oncoming/taillight clears
+URBAN_CLEAR_HOLD_S = 3.0         # Hold low beams after leaving lit town/gas-station corridor
+MIN_HIGH_BEAM_HOLD_S = 1.5       # Ignore <1.5s stock HBA glitches if vision sees clear dark road
+OVERRIDE_DARK_CONFIRM_S = 0.6    # Require 0.6s clean dark vision before overriding stock HBA=LOW -> HIGH
+
+# Sharp low-speed turn suppression (intersections / driveways)
+SHARP_TURN_STEER_DEG = 60.0
+SHARP_TURN_MAX_SPEED_MS = 13.4   # 30 mph
+
+
+class HbaMode(IntEnum):
+  OFF = 0          # Pure stock HBA passthrough
+  VETO_ONLY = 1    # Only veto bad stock turn-ons + anti-flicker; never override stock LOW -> HIGH
+  SUPPLEMENT = 2   # Full smart HBA: veto bad turn-ons AND override stock false dips on dark clear roads
+
+
+class HbaReason(IntEnum):
+  PASSTHROUGH = 0
+  STALK_INACTIVE = 1
+  MANUAL_OVERRIDE = 2
+  LOW_SPEED = 3
+  LEAD_VEHICLE = 4
+  VISION_ONCOMING = 5
+  VISION_TAILLIGHT = 6
+  URBAN_LIT = 7
+  SHARP_TURN = 8
+  TRAFFIC_HOLD = 9
+  STOCK_DIM_DEFER = 10      # Stock dimmed & ambiguous corridor light -> trust stock
+  STOCK_HIGH_OK = 11        # Stock wants HIGH and all checks clear
+  OVERRIDE_FALSE_DIP = 12   # Stock dipped for sign/porch light; vision+leads confirm dark clear road -> HIGH
+  STOCK_LOW_WAIT = 13       # Stock is LOW and road not dark/confirmed clear enough to override
+
+
+@dataclass(frozen=True)
+class HbaInputs:
+  mono_time: float
+  v_ego: float
+  steering_angle_deg: float
+  hba_control_mode: bool
+  headlamp_low: bool
+  headlamp_high: bool
+  headlamp_high_sw: bool
+  stock_hba_state: int      # 1 = stock LOW, 2 = stock HIGH
+  lead_present: bool
+  lead_dist_m: float
+  vision: VisionDetection | None
+  urban_map_suppress: bool = False  # Optional OSM residential/low-speed-limit suppression
+
+
+@dataclass(frozen=True)
+class HbaOutput:
+  desired_state: int        # CMD_PASSTHROUGH(0), CMD_LOW_BEAM(1), CMD_HIGH_BEAM(2)
+  reason: HbaReason
+  confidence: float
+
+
+class HbaController:
+  def __init__(self, mode: HbaMode = HbaMode.SUPPLEMENT):
+    self.mode = mode
+    self._high_beam_active = False
+    self._speed_allowed = False
+    self._last_traffic_t = -1e9
+    self._last_lead_t = -1e9
+    self._last_urban_t = -1e9
+    self._last_high_on_t = -1e9
+    self._dark_clear_since_t: float | None = None
+    self._prev_stock_high = False
+
+  def reset(self) -> None:
+    self._high_beam_active = False
+    self._speed_allowed = False
+    self._last_traffic_t = -1e9
+    self._last_lead_t = -1e9
+    self._last_urban_t = -1e9
+    self._last_high_on_t = -1e9
+    self._dark_clear_since_t = None
+    self._prev_stock_high = False
+
+  def update(self, inp: HbaInputs) -> HbaOutput:
+    t = inp.mono_time
+    if self.mode == HbaMode.OFF:
+      self._high_beam_active = inp.stock_hba_state == 2
+      return HbaOutput(CMD_PASSTHROUGH, HbaReason.PASSTHROUGH, 1.0)
+
+    # Driver stalk / manual override always takes immediate precedence
+    if inp.headlamp_high_sw:
+      self._high_beam_active = True
+      return HbaOutput(CMD_PASSTHROUGH, HbaReason.MANUAL_OVERRIDE, 1.0)
+
+    if not inp.hba_control_mode or not inp.headlamp_low:
+      self._high_beam_active = False
+      self._dark_clear_since_t = None
+      return HbaOutput(CMD_PASSTHROUGH, HbaReason.STALK_INACTIVE, 1.0)
+
+    # Speed hysteresis
+    if inp.v_ego >= SPEED_ENABLE_MS:
+      self._speed_allowed = True
+    elif inp.v_ego < SPEED_DISABLE_MS:
+      self._speed_allowed = False
+
+    stock_high = inp.stock_hba_state == 2
+    stock_just_dimmed = self._prev_stock_high and not stock_high
+    self._prev_stock_high = stock_high
+
+    vis = inp.vision
+    lead_blocking = inp.lead_present and inp.lead_dist_m <= LEAD_VETO_DIST_M
+    if lead_blocking:
+      self._last_lead_t = t
+
+    vision_oncoming = bool(vis is not None and vis.oncoming_vehicle)
+    vision_taillight = bool(vis is not None and vis.taillight_vehicle)
+    if vision_oncoming or vision_taillight:
+      self._last_traffic_t = t
+
+    urban_now = inp.urban_map_suppress or bool(vis is not None and vis.urban_lit)
+    if urban_now:
+      self._last_urban_t = t
+
+    # Track how long the road has been continuously dark & 100% clear of all corridor lights
+    # Never override stock HBA=LOW -> HIGH if >=2 overhead streetlights are present above the road
+    vision_clean_dark = (
+      vis is not None
+      and vis.is_dark_road
+      and vis.overhead_light_count <= 1
+      and not vis.oncoming_vehicle
+      and not vis.taillight_vehicle
+      and not vis.ambiguous_corridor_light
+      and not lead_blocking
+      and not urban_now
+    )
+    if vision_clean_dark:
+      if self._dark_clear_since_t is None:
+        self._dark_clear_since_t = t
+    else:
+      self._dark_clear_since_t = None
+
+    # --- HARD VETOES (0 ms instant dim, never override) ---
+    if not self._speed_allowed:
+      self._high_beam_active = False
+      return HbaOutput(CMD_LOW_BEAM, HbaReason.LOW_SPEED, 1.0)
+
+    if abs(inp.steering_angle_deg) >= SHARP_TURN_STEER_DEG and inp.v_ego <= SHARP_TURN_MAX_SPEED_MS:
+      self._high_beam_active = False
+      return HbaOutput(CMD_LOW_BEAM, HbaReason.SHARP_TURN, 1.0)
+
+    if vision_oncoming:
+      self._high_beam_active = False
+      return HbaOutput(CMD_LOW_BEAM, HbaReason.VISION_ONCOMING, 1.0)
+
+    if vision_taillight:
+      self._high_beam_active = False
+      return HbaOutput(CMD_LOW_BEAM, HbaReason.VISION_TAILLIGHT, 1.0)
+
+    if lead_blocking:
+      self._high_beam_active = False
+      return HbaOutput(CMD_LOW_BEAM, HbaReason.LEAD_VEHICLE, 1.0)
+
+    if urban_now:
+      self._high_beam_active = False
+      return HbaOutput(CMD_LOW_BEAM, HbaReason.URBAN_LIT, 1.0)
+
+    # --- ANTI-FLICKER HOLD TIMERS ---
+    if (t - self._last_traffic_t) < TRAFFIC_CLEAR_HOLD_S:
+      self._high_beam_active = False
+      return HbaOutput(CMD_LOW_BEAM, HbaReason.TRAFFIC_HOLD, 1.0)
+
+    if (t - self._last_lead_t) < LEAD_CLEAR_HOLD_S:
+      self._high_beam_active = False
+      return HbaOutput(CMD_LOW_BEAM, HbaReason.TRAFFIC_HOLD, 1.0)
+
+    if (t - self._last_urban_t) < URBAN_CLEAR_HOLD_S:
+      self._high_beam_active = False
+      return HbaOutput(CMD_LOW_BEAM, HbaReason.URBAN_LIT, 1.0)
+
+    # --- ALLOW / SUPPLEMENT LOGIC ---
+    if stock_high:
+      if not self._high_beam_active:
+        self._last_high_on_t = t
+      self._high_beam_active = True
+      return HbaOutput(CMD_HIGH_BEAM, HbaReason.STOCK_HIGH_OK, 1.0)
+
+    # Stock HBA wants LOW (1). In VETO_ONLY mode, always respect stock LOW.
+    if self.mode == HbaMode.VETO_ONLY or vis is None:
+      self._high_beam_active = False
+      return HbaOutput(CMD_LOW_BEAM, HbaReason.STOCK_LOW_WAIT, 0.5)
+
+    # If there is ANY ambiguous light in the road corridor and stock dimmed, defer to stock for safety!
+    if vis.ambiguous_corridor_light:
+      self._high_beam_active = False
+      return HbaOutput(CMD_LOW_BEAM, HbaReason.STOCK_DIM_DEFER, 0.8)
+
+    # Vision + leads confirm a pitch-black road with ZERO corridor lights (only signs/porch lights or dark road).
+    # Keep high beams ON seamlessly across stock HBA false dips, or turn ON after 0.6s continuous dark+clear.
+    dark_confirmed = (
+      self._dark_clear_since_t is not None
+      and (t - self._dark_clear_since_t) >= OVERRIDE_DARK_CONFIRM_S
+    )
+    if dark_confirmed or (self._high_beam_active and vision_clean_dark):
+      if not self._high_beam_active:
+        self._last_high_on_t = t
+      self._high_beam_active = True
+      return HbaOutput(CMD_HIGH_BEAM, HbaReason.OVERRIDE_FALSE_DIP, 0.95)
+
+    self._high_beam_active = False
+    return HbaOutput(CMD_LOW_BEAM, HbaReason.STOCK_LOW_WAIT, 0.7)
