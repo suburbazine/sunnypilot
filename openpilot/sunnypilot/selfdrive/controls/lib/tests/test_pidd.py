@@ -8,7 +8,6 @@ import math
 from types import SimpleNamespace
 
 import numpy as np
-import pytest
 
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.honda.values import CAR as HONDA
@@ -126,11 +125,11 @@ class TestPidd(OpenpilotTestCase):
     controller.update_torque_parameters(2 * controller.lat_accel_factor, 0.0, controller.friction)
     assert np.allclose(controller.kp, [k / 2 for k in kp])
     assert np.allclose(controller.pid._k_p[1], controller.kp)
-    assert controller.pid.k_p == pytest.approx(kp_15_init / 2.0)
+    self.assertAlmostEqual(controller.pid.k_p, kp_15_init / 2.0, places=6)
 
     controller.update_torque_parameters(0.5 * controller.offline_lat_accel_factor, 0.0, 0.0)
     assert np.allclose(controller.kp, kp)
-    assert controller.pid.k_p == pytest.approx(kp_15_init)
+    self.assertAlmostEqual(controller.pid.k_p, kp_15_init, places=6)
 
   def test_reusable_pid_log_and_measured_curvature_kwarg(self):
     CI = setup_car(HYUNDAI.KIA_STINGER)
@@ -164,6 +163,6 @@ class TestPidd(OpenpilotTestCase):
   def test_torqued_learns_under_pidd(self):
     estimator = TorqueEstimator(setup_car(HYUNDAI.KIA_STINGER).CP.as_reader())
     offline = get_torque_params()[HYUNDAI.KIA_STINGER]
-    assert estimator.offline_latAccelFactor == pytest.approx(offline['LAT_ACCEL_FACTOR'])
-    assert estimator.offline_friction == pytest.approx(offline['FRICTION'])
+    self.assertAlmostEqual(estimator.offline_latAccelFactor, offline['LAT_ACCEL_FACTOR'], places=6)
+    self.assertAlmostEqual(estimator.offline_friction, offline['FRICTION'], places=6)
     assert estimator.max_lataccel_factor > estimator.min_lataccel_factor
