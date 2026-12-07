@@ -44,8 +44,9 @@ class AccelBoost:
 
     # Gate off behind close leads and ramp gently (~1.5 s) when a turning lead clears
     raw_lead_gate = 1.0
-    if 'radarState' in sm:
-      lead = sm['radarState'].leadOne
+    radar_state = sm.data.get('radarState') if hasattr(sm, 'data') else sm.get('radarState')
+    if radar_state is not None:
+      lead = radar_state.leadOne
       if lead.present:
         raw_lead_gate = interp(lead.dRel, _LEAD_DIST_GATE_BP, _GATE_VALS)
     if raw_lead_gate < self.lead_gate_filter.x:

@@ -167,3 +167,14 @@ class TestLongitudinalTune(OpenpilotTestCase):
     assert STOP_DISTANCE * LEAD_DANGER_FACTOR >= 6.0
     for personality in (LP.aggressive, LP.standard, LP.relaxed):
       assert get_safe_obstacle_distance(0.0, get_T_FOLLOW(personality)) == STOP_DISTANCE
+
+  def test_accel_boost_works_with_real_submaster(self):
+    # Regression test: cereal messaging.SubMaster implements __getitem__ without __contains__,
+    # so `'radarState' in sm` raises KeyError(0). Must inspect `sm.data` instead.
+    import openpilot.cereal.messaging as messaging
+    sm = messaging.SubMaster(['carState', 'selfdriveState', 'radarState', 'modelV2'])
+    ab = AccelBoost()
+    out = ab.update(sm, 0.5, 0.0)
+    assert out >= 0.5
+    out_brake = ab.update(sm, -1.0, 0.0)
+    assert out_brake == -1.0
