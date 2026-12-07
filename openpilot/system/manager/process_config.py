@@ -201,6 +201,7 @@ procs += [
   PythonProcess("mando_ecsd", "openpilot.sunnypilot.mando_ecs.mando_ecsd", mando_ecs_enabled),
   PythonProcess("ecs_voiced", "openpilot.sunnypilot.mando_ecs.ecs_voiced", mando_ecs_voice_enabled),
   PythonProcess("hbad", "openpilot.sunnypilot.hba.hbad", hbad_enabled),
+  PythonProcess("ar_streamd", "openpilot.sunnypilot.ar_bridge.ar_streamd", always_run),
 ]
 
 if os.path.exists("../../sunnypilot/sunnylink/uploader.py"):
