@@ -28,7 +28,7 @@ from openpilot.selfdrive.modeld.modeld import LAT_SMOOTH_SECONDS
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 
 from openpilot.sunnypilot.selfdrive.controls.controlsd_ext import ControlsExt
-from openpilot.sunnypilot.selfdrive.controls.lib.latcontrol_torque_v0 import LatControlTorque as LatControlTorqueV0
+from openpilot.sunnypilot.selfdrive.controls.lib.pidd import LatControlPidd, pidd_selected
 
 State = log.SelfdriveState.OpenpilotState
 LaneChangeState = log.LaneChangeState
@@ -200,21 +200,23 @@ class Controls(ControlsExt):
       self.LaC = LatControlAngle(self.CP, self.CP_SP, self.CI, DT_CTRL)
     elif self._is_curvature_control:
       self.LaC = LatControlCurvature(self.CP, self.CP_SP, self.CI, DT_CTRL)
-    elif self._is_pid_tuning:
+    elif self._is_pid_tuning and not pidd_selected(self.CP):
       self.LaC = LatControlPID(self.CP, self.CP_SP, self.CI, DT_CTRL)
     elif self._is_torque_tuning:
       self.LaC = LatControlTorque(self.CP, self.CP_SP, self.CI, DT_CTRL)
+    else:
+      self.LaC = None  # initialized by ControlsExt.initialize_lateral_control (e.g. pidd)
 
     self.LaC = ControlsExt.initialize_lateral_control(self, self.LaC, self.CI, DT_CTRL)
 
-    # Derive lateralControlState union field from final self.LaC (after EnforceTorqueControl / V0 swap)
+    # Derive lateralControlState union field from final self.LaC (after EnforceTorqueControl / V0 / pidd swap)
     if isinstance(self.LaC, (LatControlTorque, LatControlTorqueV0)):
       self._lac_log_field = 'torqueState'
     elif isinstance(self.LaC, LatControlAngle):
       self._lac_log_field = 'angleState'
     elif isinstance(self.LaC, LatControlCurvature):
       self._lac_log_field = 'curvatureState'
-    elif isinstance(self.LaC, LatControlPID):
+    elif isinstance(self.LaC, (LatControlPID, LatControlPidd)):
       self._lac_log_field = 'pidState'
     else:
       self._lac_log_field = None

@@ -18,7 +18,7 @@ def _compile_gain(gain: Gain) -> tuple[tuple[Sequence[float], Sequence[float]] |
 
 class PIDController:
   __slots__ = (
-    "_k_p", "_k_i", "_k_d",
+    "_k_p_raw", "_k_i_raw", "_k_d_raw",
     "_kp_table", "_ki_table", "_kd_table",
     "_kp_const", "_ki_const", "_kd_const",
     "_kp_val", "_ki_val", "_kd_val",
@@ -28,9 +28,7 @@ class PIDController:
   )
 
   def __init__(self, k_p: Gain, k_i: Gain, k_d: Gain = 0., pos_limit=1e308, neg_limit=-1e308, rate=100):
-    self._k_p, self._kp_table, self._kp_const, self._kp_val = _compile_gain(k_p)
-    self._k_i, self._ki_table, self._ki_const, self._ki_val = _compile_gain(k_i)
-    self._k_d, self._kd_table, self._kd_const, self._kd_val = _compile_gain(k_d)
+    self.set_gains(k_p, k_i, k_d)
 
     self.set_limits(pos_limit, neg_limit)
 
@@ -38,6 +36,35 @@ class PIDController:
     self.speed = 0.0
 
     self.reset()
+
+  def set_gains(self, k_p: Gain, k_i: Gain, k_d: Gain = 0.) -> None:
+    self._k_p_raw, self._kp_table, self._kp_const, self._kp_val = _compile_gain(k_p)
+    self._k_i_raw, self._ki_table, self._ki_const, self._ki_val = _compile_gain(k_i)
+    self._k_d_raw, self._kd_table, self._kd_const, self._kd_val = _compile_gain(k_d)
+
+  @property
+  def _k_p(self):
+    return self._k_p_raw
+
+  @_k_p.setter
+  def _k_p(self, gain: Gain) -> None:
+    self._k_p_raw, self._kp_table, self._kp_const, self._kp_val = _compile_gain(gain)
+
+  @property
+  def _k_i(self):
+    return self._k_i_raw
+
+  @_k_i.setter
+  def _k_i(self, gain: Gain) -> None:
+    self._k_i_raw, self._ki_table, self._ki_const, self._ki_val = _compile_gain(gain)
+
+  @property
+  def _k_d(self):
+    return self._k_d_raw
+
+  @_k_d.setter
+  def _k_d(self, gain: Gain) -> None:
+    self._k_d_raw, self._kd_table, self._kd_const, self._kd_val = _compile_gain(gain)
 
   @property
   def k_p(self):
