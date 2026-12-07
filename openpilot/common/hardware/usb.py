@@ -9,11 +9,27 @@ USB_DEVICES_PATH = Path("/sys/bus/usb/devices")
 TYPEC_CC_ORIENTATION_PATH = Path("/sys/class/power_supply/usb/typec_cc_orientation")
 UDC_PATH = Path("/sys/class/udc")
 PRIMARY_USB_CONTROLLER = "a600000.ssusb"
+LINUX_ROOT_HUB_VID = 0x1D6B
 
 
 def is_chestnut_usb_id(vendor_id: int, product_id: int, include_bootloader: bool = False) -> bool:
   ids = CHESTNUT_USB_IDS + CHESTNUT_ROM_USB_IDS if include_bootloader else CHESTNUT_USB_IDS
   return (vendor_id, product_id) in ids
+
+
+def non_chestnut_usb_device_connected() -> bool:
+  """Whether a non-Chestnut USB peripheral (e.g. external SSD) is enumerated on the primary USB-C port."""
+  for device in usb_devices():
+    ctrl = controller(device)
+    if ctrl is None or ctrl.name != PRIMARY_USB_CONTROLLER:
+      continue
+    vendor_id = read_int(device / "idVendor", 16)
+    product_id = read_int(device / "idProduct", 16)
+    if vendor_id in (0, LINUX_ROOT_HUB_VID):
+      continue
+    if not is_chestnut_usb_id(vendor_id, product_id, include_bootloader=True):
+      return True
+  return False
 
 
 def get_usb_topology() -> set[str]:

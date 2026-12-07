@@ -34,7 +34,7 @@ from msgq.visionipc import VisionIpcClient, VisionBuf
 from opendbc.car.car_helpers import get_demo_car_params
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.params import Params
-from openpilot.common.hardware.usb import cable_connected, usb_host_connected
+from openpilot.common.hardware.usb import cable_connected, non_chestnut_usb_device_connected, usb_host_connected
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.realtime import config_realtime_process, drop_realtime, set_core_affinity, DT_MDL
 from openpilot.common.transformations.camera import DEVICE_CAMERAS
@@ -276,14 +276,18 @@ class ModelState(ModelStateBase):
 def main(demo=False):
   cloudlog.warning("modeld init")
 
-  # a cable is a chestnut on its way, unless a USB host is on it
-  CHESTNUT = chestnut_compiled() and (chestnut_present() or (cable_connected() and not usb_host_connected()))
+  # a cable is a chestnut on its way, unless a USB host or non-chestnut peripheral is on it
+  CHESTNUT = chestnut_compiled() and (
+    chestnut_present() or (cable_connected() and not usb_host_connected() and not non_chestnut_usb_device_connected())
+  )
   if CHESTNUT:
     from tinygrad.runtime.ops_amd import AMDDevice
     AMDDevice.wait_timeout_ms = 3000
   params = Params()
   params.put_bool("ChestnutLoading", CHESTNUT)
   params.remove("ChestnutActive")
+  if not CHESTNUT:
+    params.remove("ChestnutRetry")
 
   gc.disable()
 
@@ -330,7 +334,12 @@ def main(demo=False):
     loader.start()
     loader.join(BIG_MODEL_TIMEOUT)
     model = big_model
-    if model is None and not params.get_bool("ChestnutRetry"):
+    if model is None and non_chestnut_usb_device_connected():
+      cloudlog.info("non-chestnut USB device detected during chestnut wait, using small model")
+      CHESTNUT = False
+      params.remove("ChestnutRetry")
+      params.remove("ChestnutActive")
+    elif model is None and not params.get_bool("ChestnutRetry"):
       # a crank can cut the chestnut power during the load, retry once with an onroad cycle
       cloudlog.error("big model load failed, cycling onroad to retry")
       params.put_bool("ChestnutRetry", True)

@@ -3,7 +3,7 @@ import time
 from pathlib import Path
 
 from openpilot.common.hardware import AGNOS
-from openpilot.common.hardware.usb import CHESTNUT_USB_PRODUCT, USB_DEVICES_PATH, is_chestnut_usb_id
+from openpilot.common.hardware.usb import CHESTNUT_USB_PRODUCT, USB_DEVICES_PATH, is_chestnut_usb_id, non_chestnut_usb_device_connected
 
 MODELS_DIR = Path(__file__).resolve().parent / 'models'
 
@@ -34,6 +34,8 @@ def wait_for_chestnut(timeout: float = 10.) -> None:
   # the cable is detected before chestnut enumerates
   st = time.monotonic()
   while not chestnut_present():
+    if non_chestnut_usb_device_connected():
+      raise TimeoutError("non-chestnut USB device detected on USB-C port")
     if time.monotonic() - st > timeout:
       raise TimeoutError("chestnut did not enumerate")
     time.sleep(0.1)
