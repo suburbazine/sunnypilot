@@ -42,6 +42,7 @@ TELEMETRY_SERVICES: tuple[str, ...] = (
   "gpsLocationSP",
   "narrowRoadCameraState",
   "carParams",
+  "accelerometer",
 )
 
 VIDEO_SERVICES: dict[str, str] = {name: spec.service for name, spec in CAMERAS.items()}

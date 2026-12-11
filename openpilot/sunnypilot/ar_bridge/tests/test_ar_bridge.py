@@ -365,7 +365,7 @@ class TestCalibrationAndTelemetry(unittest.TestCase):
       "calibTransform", "rpyCalib", "wideFromDeviceEuler", "camHeightM", "vEgoMps",
       "steerDeg", "leftBlinker", "rightBlinker", "engaged", "latActive", "latMode",
       "hbaActive", "hbaHigh", "hbaReason", "started", "gpsValid", "gpsLat", "gpsLon",
-      "gpsBearingDeg", "gpsAltM", "path", "lanes", "edges", "leads",
+      "gpsBearingDeg", "gpsAltM", "path", "lanes", "edges", "leads", "accelMps2",
     }
     self.assertEqual(set(telem.keys()), expected_keys)
     self.assertEqual(telem["type"], "telemetry")
@@ -417,6 +417,43 @@ class TestCalibrationAndTelemetry(unittest.TestCase):
     # Leads from radarState
     self.assertEqual(len(telem["leads"]), 1)
     self.assertEqual(telem["leads"][0], {"dRel": 42.5, "yRel": -0.3, "vRel": -1.2, "prob": 0.98, "radar": True})
+    self.assertEqual(telem["accelMps2"], [])
+
+  def test_accelerometer_imu_export_and_gating(self) -> None:
+    self.assertIn("accelerometer", TELEMETRY_SERVICES)
+
+    # Valid 3-axis IMU reading
+    sm = _make_full_mock_sm()
+    sm.data["accelerometer"] = SimpleNamespace(
+      which=lambda: "acceleration",
+      acceleration=SimpleNamespace(v=[0.1234, -0.3567, 9.7912]),
+    )
+    sm.seen["accelerometer"] = True
+    sm.valid = {"accelerometer": True}
+    telem = build_telemetry(sm, cam="wide", hba_status=(False, False, "NONE"))
+    self.assertEqual(telem["accelMps2"], [0.123, -0.357, 9.791])
+
+    # Invalid flag -> empty list
+    sm.valid["accelerometer"] = False
+    self.assertEqual(build_telemetry(sm, cam="wide", hba_status=(False, False, "NONE"))["accelMps2"], [])
+
+    # Unseen (offroad) -> empty list
+    sm.valid["accelerometer"] = True
+    sm.seen["accelerometer"] = False
+    self.assertEqual(build_telemetry(sm, cam="wide", hba_status=(False, False, "NONE"))["accelMps2"], [])
+
+    # Uninitialized zero vector or NaN -> empty list
+    sm.seen["accelerometer"] = True
+    sm.data["accelerometer"] = SimpleNamespace(
+      which=lambda: "acceleration",
+      acceleration=SimpleNamespace(v=[0.0, 0.0, 0.0]),
+    )
+    self.assertEqual(build_telemetry(sm, cam="wide", hba_status=(False, False, "NONE"))["accelMps2"], [])
+    sm.data["accelerometer"] = SimpleNamespace(
+      which=lambda: "acceleration",
+      acceleration=SimpleNamespace(v=[math.nan, 0.0, 9.81]),
+    )
+    self.assertEqual(build_telemetry(sm, cam="wide", hba_status=(False, False, "NONE"))["accelMps2"], [])
 
   def test_telemetry_vision_lead_fallback_mads_and_fused_gps(self) -> None:
     gps_sp = SimpleNamespace(hasFix=True, gpsOK=True, latitude=38.25, longitude=-85.75, bearingDeg=90.5)

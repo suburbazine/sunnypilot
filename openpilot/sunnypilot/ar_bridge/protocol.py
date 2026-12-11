@@ -626,6 +626,40 @@ def _extract_leads(sm: Any, v_ego: float) -> list[dict[str, Any]]:
   return leads
 
 
+def _extract_accel_mps2(sm: Any) -> list[float]:
+  """Extract raw 3-axis Comma Four windshield IMU acceleration [ax, ay, az] in m/s^2."""
+  accel_evt = sm.data.get("accelerometer")
+  if accel_evt is None:
+    return []
+  seen_map = getattr(sm, "seen", None)
+  if isinstance(seen_map, dict) and not seen_map.get("accelerometer", False):
+    return []
+  valid_map = getattr(sm, "valid", None)
+  if isinstance(valid_map, dict) and not valid_map.get("accelerometer", True):
+    return []
+  which_fn = getattr(accel_evt, "which", None)
+  if callable(which_fn):
+    try:
+      if which_fn() != "acceleration":
+        return []
+    except Exception:
+      return []
+  acc = getattr(accel_evt, "acceleration", None)
+  vec = getattr(acc, "v", None) if acc is not None else None
+  if vec is None or len(vec) != 3:
+    return []
+  try:
+    vals = [float(vec[0]), float(vec[1]), float(vec[2])]
+  except (TypeError, ValueError, IndexError):
+    return []
+  if not all(math.isfinite(v) for v in vals):
+    return []
+  # Reject uninitialized zero vectors (a live 1g IMU always has |a| > 1.0 m/s^2)
+  if (vals[0] * vals[0] + vals[1] * vals[1] + vals[2] * vals[2]) < 1.0:
+    return []
+  return [round(vals[0], 3), round(vals[1], 3), round(vals[2], 3)]
+
+
 def extract_telemetry_base(
   sm: Any,
   *,
@@ -727,6 +761,7 @@ def extract_telemetry_base(
         edges_out.append(_subsample_xyzt(road_edges[idx], z_offset=0.0, step=2))
 
   leads_out = _extract_leads(sm, v_ego)
+  accel_mps2 = _extract_accel_mps2(sm)
 
   return {
     "type": "telemetry",
@@ -755,6 +790,7 @@ def extract_telemetry_base(
     "lanes": lanes_out,
     "edges": edges_out,
     "leads": leads_out,
+    "accelMps2": accel_mps2,
   }
 
 
@@ -810,6 +846,7 @@ def finalize_telemetry_for_camera(
     "lanes": base["lanes"],
     "edges": base["edges"],
     "leads": base["leads"],
+    "accelMps2": base.get("accelMps2", []),
   }
 
 
