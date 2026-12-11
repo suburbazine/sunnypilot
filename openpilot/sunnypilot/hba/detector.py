@@ -165,6 +165,8 @@ def _extract_blobs(
   outer_pad = max(5, int(round(0.019 * full_w)))
   bg_pad_x = max(14, int(round(0.055 * full_w)))
   bg_pad_y = max(6, int(round(0.025 * full_h)))
+  outer_step = 2 if outer_pad >= 8 else 1
+  bg_step_x = 4 if bg_pad_x >= 24 else 2
   raw_blobs = []
   for run_ids in groups.values():
     area = 0
@@ -229,14 +231,21 @@ def _extract_blobs(
     # 2. Measure isotropic outer optical bloom annulus (~0.6%..1.9% width, strictly outside tight ring & bright cores)
     #    Using the MEDIAN (not mean) ignores adjacent signs/gantries/text-split sign halves on 1-2 sides
     #    while capturing true 360-degree radial lens/atmospheric bloom of active oncoming headlights!
+    #    O(n) uint8 np.partition avoids float64 copies/sorts on ARM64 Silver cores.
     oy0 = max(0, y_min - outer_pad)
     oy1 = min(h_roi, y_max + outer_pad + 1)
     ox0 = max(0, x_min - outer_pad)
     ox1 = min(w_roi, x_max + outer_pad + 1)
     outer_m = ~mask[oy0:oy1, ox0:ox1]
     outer_m[(py0 - oy0):(py1 - oy0), (px0 - ox0):(px1 - ox0)] = False
-    if outer_m.any():
-      outer_y = float(np.median(y_roi[oy0:oy1, ox0:ox1][outer_m]))
+    if outer_step > 1:
+      o_vals = y_roi[oy0:oy1:outer_step, ox0:ox1:outer_step][outer_m[::outer_step, ::outer_step]]
+      if o_vals.size == 0 and outer_m.any():
+        o_vals = y_roi[oy0:oy1, ox0:ox1][outer_m]
+    else:
+      o_vals = y_roi[oy0:oy1, ox0:ox1][outer_m]
+    if o_vals.size > 0:
+      outer_y = float(np.partition(o_vals, o_vals.size // 2)[o_vals.size // 2])
     else:
       outer_y = ring_y
 
@@ -247,12 +256,11 @@ def _extract_blobs(
     bx1 = min(w_roi, x_max + bg_pad_x + 1)
     bg_m = ~mask[by0:by1, bx0:bx1]
     bg_m[(oy0 - by0):(oy1 - by0), (ox0 - bx0):(ox1 - bx0)] = False
-    bg_sub_y = y_roi[by0:by1:2, bx0:bx1:2]
-    bg_sub_m = bg_m[::2, ::2]
-    if bg_sub_m.any():
-      local_bg_y = float(np.median(bg_sub_y[bg_sub_m]))
-    elif bg_m.any():
-      local_bg_y = float(np.median(y_roi[by0:by1, bx0:bx1][bg_m]))
+    b_vals = y_roi[by0:by1:2, bx0:bx1:bg_step_x][bg_m[::2, ::bg_step_x]]
+    if b_vals.size == 0 and bg_m.any():
+      b_vals = y_roi[by0:by1, bx0:bx1][bg_m]
+    if b_vals.size > 0:
+      local_bg_y = float(np.partition(b_vals, b_vals.size // 2)[b_vals.size // 2])
     else:
       local_bg_y = outer_y
 
