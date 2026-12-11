@@ -38,6 +38,28 @@ def _draw_blob(y, u, v, cx_norm: float, cy_norm: float, rx: int, ry: int, y_val:
   v[y0:y1, x0:x1] = v_val
 
 
+def _draw_headlight(
+  y, u, v, cx_norm: float, cy_norm: float, rx: int, ry: int,
+  peak_y: int = 250, ring_y: int = 105, outer_y: int = 38,
+  u_val: int = 128, v_val: int = 128,
+):
+  """Draw an active oncoming headlight with realistic isotropic lens/atmospheric bloom."""
+  h, w = y.shape
+  cx, cy = int(cx_norm * w), int(cy_norm * h)
+  out_r = max(6, int(round(0.022 * w)))
+  in_r = max(3, int(round(0.008 * w)))
+  # Outer isotropic optical bloom
+  oy0, oy1 = max(0, cy - ry - out_r), min(h, cy + ry + out_r + 1)
+  ox0, ox1 = max(0, cx - rx - out_r), min(w, cx + rx + out_r + 1)
+  y[oy0:oy1, ox0:ox1] = np.maximum(y[oy0:oy1, ox0:ox1], np.uint8(outer_y))
+  # Inner tight halo
+  iy0, iy1 = max(0, cy - ry - in_r), min(h, cy + ry + in_r + 1)
+  ix0, ix1 = max(0, cx - rx - in_r), min(w, cx + rx + in_r + 1)
+  y[iy0:iy1, ix0:ix1] = np.maximum(y[iy0:iy1, ix0:ix1], np.uint8(ring_y))
+  # Saturated headlight core
+  _draw_blob(y, u, v, cx_norm, cy_norm, rx, ry, peak_y, u_val, v_val)
+
+
 class TestHba(unittest.TestCase):
   def test_ipc_binary_compat_between_openpilot_and_opendbc(self):
     with tempfile.TemporaryDirectory() as td:
@@ -68,9 +90,9 @@ class TestHba(unittest.TestCase):
   def test_detector_detects_oncoming_headlight_pair_immediately(self):
     det = HbaVisionDetector()
     y, u, v = _blank_night_yuv()
-    # Two oncoming headlights in left lane just below horizon
-    _draw_blob(y, u, v, 0.44, 0.52, 4, 3, 250, 128, 128)
-    _draw_blob(y, u, v, 0.48, 0.52, 4, 3, 250, 128, 128)
+    # Two oncoming headlights in left lane just below horizon with optical bloom
+    _draw_headlight(y, u, v, 0.44, 0.52, 4, 3, peak_y=250, ring_y=115, outer_y=42)
+    _draw_headlight(y, u, v, 0.48, 0.52, 4, 3, peak_y=250, ring_y=115, outer_y=42)
     res = det.analyze_yuv(y, u, v, high_conversion_gain=True, exposure_pct=13.0)
     self.assertTrue(res.oncoming_vehicle)
     self.assertFalse(res.taillight_vehicle)
@@ -78,7 +100,7 @@ class TestHba(unittest.TestCase):
   def test_detector_detects_single_motorcycle_headlight_in_corridor(self):
     det = HbaVisionDetector()
     y, u, v = _blank_night_yuv()
-    _draw_blob(y, u, v, 0.46, 0.51, 2, 2, 220, 128, 128)
+    _draw_headlight(y, u, v, 0.46, 0.51, 2, 2, peak_y=225, ring_y=78, outer_y=24)
     res1 = det.analyze_yuv(y, u, v, high_conversion_gain=True, exposure_pct=13.0)
     # Frame 1 marks ambiguous corridor light (immediately defers to stock if stock dims)
     self.assertTrue(res1.ambiguous_corridor_light)
@@ -167,8 +189,8 @@ class TestHba(unittest.TestCase):
 
     # Now an oncoming car crests the hill -> INSTANT 0ms drop to LOW!
     y_car, u_car, v_car = _blank_night_yuv()
-    _draw_blob(y_car, u_car, v_car, 0.44, 0.51, 4, 3, 250, 128, 128)
-    _draw_blob(y_car, u_car, v_car, 0.48, 0.51, 4, 3, 250, 128, 128)
+    _draw_headlight(y_car, u_car, v_car, 0.44, 0.51, 4, 3, peak_y=250, ring_y=115, outer_y=42)
+    _draw_headlight(y_car, u_car, v_car, 0.48, 0.51, 4, 3, peak_y=250, ring_y=115, outer_y=42)
     vis_car = det.analyze_yuv(y_car, u_car, v_car, high_conversion_gain=True, exposure_pct=13.0, high_beam_currently_on=True)
     out = ctrl.update(HbaInputs(22.1, 22.0, 0.0, True, True, True, False, 1, False, 999.0, vis_car))
     self.assertEqual(out.desired_state, CMD_LOW_BEAM)
@@ -274,6 +296,58 @@ class TestHba(unittest.TestCase):
     self.assertEqual(int(y_h[10, 20]), 200)
     self.assertEqual(int(u_h[10, 20]), 90)
     self.assertEqual(int(v_h[10, 20]), 180)
+
+  def test_detector_rejects_small_white_roadside_reflectors_single_and_paired(self):
+    det = HbaVisionDetector()
+    ctrl = HbaController(mode=HbaMode.SUPPLEMENT)
+    y, u, v = _blank_night_yuv(bg_y=8)
+    # Pair of small sharp white delineator reflectors along left guardrail & right shoulder (no optical bloom)
+    _draw_blob(y, u, v, 0.42, 0.505, 1, 2, 238, 128, 128)
+    _draw_blob(y, u, v, 0.55, 0.510, 2, 2, 236, 128, 128)
+    # Close right-shoulder white post on high-beam-lit fog line (dy=+0.045, dx=+0.05)
+    y[195:225, 345:405] = 32  # lit shoulder asphalt
+    _draw_blob(y, u, v, 0.55, 0.545, 2, 2, 228, 128, 128)
+
+    for k in range(4):
+      res = det.analyze_yuv(y, u, v, high_conversion_gain=True, exposure_pct=13.0, high_beam_currently_on=True)
+      self.assertFalse(res.oncoming_vehicle)
+      self.assertFalse(res.ambiguous_corridor_light)
+      self.assertTrue(res.is_dark_road)
+      out = ctrl.update(HbaInputs(10.0 + k * 0.25, 22.0, 0.0, True, True, True, False, 1, False, 999.0, res))
+      if k >= 3:
+        self.assertEqual(out.desired_state, CMD_HIGH_BEAM)
+        self.assertEqual(out.reason, HbaReason.OVERRIDE_FALSE_DIP)
+
+  def test_detector_rejects_text_split_speed_limit_sign_and_rectangular_white_sign(self):
+    det = HbaVisionDetector()
+    y, u, v = _blank_night_yuv(bg_y=8)
+    # Simulate a bright retroreflective white "SPEED LIMIT 55" sign on right edge of corridor:
+    # dark text across the middle splits the white rectangle into upper/lower & left/right bright fragments
+    _draw_blob(y, u, v, 0.56, 0.482, 5, 2, 245, 128, 128)  # top white bar above "SPEED LIMIT"
+    _draw_blob(y, u, v, 0.553, 0.495, 2, 3, 244, 128, 128)  # left white margin beside "55"
+    _draw_blob(y, u, v, 0.567, 0.495, 2, 3, 244, 128, 128)  # right white margin beside "55"
+    # Large crisp horizontal white rectangular regulatory sign on left curve edge (like seg43 t=46.8s)
+    _draw_blob(y, u, v, 0.40, 0.482, 7, 4, 244, 128, 128)
+
+    for _ in range(3):
+      res = det.analyze_yuv(y, u, v, high_conversion_gain=True, exposure_pct=13.0, high_beam_currently_on=True)
+      self.assertFalse(res.oncoming_vehicle)
+      self.assertFalse(res.ambiguous_corridor_light)
+      self.assertTrue(res.is_dark_road)
+
+  def test_detector_rejects_white_plaque_stacked_between_yellow_signs(self):
+    det = HbaVisionDetector()
+    y, u, v = _blank_night_yuv(bg_y=8)
+    # Yellow warning diamond above & yellow speed plaque below a small white sign on the same post
+    _draw_blob(y, u, v, 0.52, 0.485, 4, 4, 240, 72, 152)  # upper yellow sign
+    _draw_blob(y, u, v, 0.52, 0.505, 3, 2, 242, 128, 128)  # middle white plaque
+    _draw_blob(y, u, v, 0.52, 0.522, 4, 3, 238, 72, 152)  # lower yellow plaque
+
+    for _ in range(3):
+      res = det.analyze_yuv(y, u, v, high_conversion_gain=True, exposure_pct=13.0, high_beam_currently_on=True)
+      self.assertFalse(res.oncoming_vehicle)
+      self.assertFalse(res.ambiguous_corridor_light)
+      self.assertTrue(res.is_dark_road)
 
 
 if __name__ == "__main__":

@@ -28,9 +28,12 @@ class LightBlob:
   mean_y: float      # mean luma [0..255]
   mean_u: float      # mean Cb [0..255] (128 = neutral; <108 = yellow/warm)
   mean_v: float      # mean Cr [0..255] (128 = neutral; >155 = red)
-  ring_y: float      # mean luma of ~2px halo surrounding blob (high = blooming emitter, low = sharp sign)
-  ring_u: float      # mean Cb of ~2px halo surrounding blob
+  ring_y: float      # mean luma of tight surrounding ring (~0.6% frame width)
+  ring_u: float      # mean Cb of tight surrounding ring
   kind: str          # 'headlight', 'taillight', 'streetlight', 'sign_yellow', 'sign_white', 'porch', 'ambiguous'
+  outer_y: float = 0.0       # mean luma of outer optical bloom annulus (~0.6%..1.9% frame width, excluding bright cores)
+  local_bg_y: float = 0.0    # median local background luma at same elevation (invariant to range & lit asphalt)
+  fill_ratio: float = 0.0    # area / (bw_px * bh_px) rectangularity metric
 
 
 @dataclass(frozen=True)
@@ -59,7 +62,7 @@ def _extract_blobs(
   full_h: int,
   min_area: int = 2,
   max_blobs: int = 32,
-) -> list[tuple[float, float, float, float, int, float, float, float, float, float, float]]:
+) -> list[tuple[float, float, float, float, int, float, float, float, float, float, float, float, float, float]]:
   """Fast 8-connected component extraction via vectorized row-run union-find (pure NumPy)."""
   if not mask.any():
     return []
@@ -81,6 +84,8 @@ def _extract_blobs(
   # If scene is massively flooded (daytime or giant bright glare), return one synthetic canopy blob
   if total_px > 5000:
     ys, xs = np.nonzero(mask)
+    m_y = float(y_roi[ys, xs].mean())
+    m_u = float(u_roi[ys, xs].mean())
     return [(
       (x0_px + float(xs.mean())) / full_w,
       (y0_px + float(ys.mean())) / full_h,
@@ -88,11 +93,14 @@ def _extract_blobs(
       float(ys.max() - ys.min() + 1) / full_h,
       total_px,
       float(y_roi[ys, xs].max()),
-      float(y_roi[ys, xs].mean()),
-      float(u_roi[ys, xs].mean()),
+      m_y,
+      m_u,
       float(v_roi[ys, xs].mean()),
-      float(y_roi[ys, xs].mean()),
-      float(u_roi[ys, xs].mean()),
+      m_y,
+      m_u,
+      m_y,
+      m_y,
+      1.0,
     )]
 
   r_y = (starts // stride_p).tolist()
@@ -153,7 +161,10 @@ def _extract_blobs(
     else:
       grp.append(i)
 
-  ring_pad = max(2, int(round(2.0 * (full_w / 526.0))))
+  ring_pad = max(2, int(round(0.006 * full_w)))
+  outer_pad = max(5, int(round(0.019 * full_w)))
+  bg_pad_x = max(14, int(round(0.055 * full_w)))
+  bg_pad_y = max(6, int(round(0.025 * full_h)))
   raw_blobs = []
   for run_ids in groups.values():
     area = 0
@@ -202,7 +213,7 @@ def _extract_blobs(
       cx_px = x_min + float(ax.mean())
       cy_px = y_min + float(ay.mean())
 
-    # Measure ~2px surrounding halo brightness/chroma (active headlights bloom strongly; flat signs cut off sharply)
+    # 1. Measure tight surrounding ring (~0.6% frame width)
     py0 = max(0, y_min - ring_pad)
     py1 = min(h_roi, y_max + ring_pad + 1)
     px0 = max(0, x_min - ring_pad)
@@ -214,6 +225,38 @@ def _extract_blobs(
     else:
       ring_y = float(yv_f.mean())
       ring_u = float(uv.mean())
+
+    # 2. Measure isotropic outer optical bloom annulus (~0.6%..1.9% width, strictly outside tight ring & bright cores)
+    #    Using the MEDIAN (not mean) ignores adjacent signs/gantries/text-split sign halves on 1-2 sides
+    #    while capturing true 360-degree radial lens/atmospheric bloom of active oncoming headlights!
+    oy0 = max(0, y_min - outer_pad)
+    oy1 = min(h_roi, y_max + outer_pad + 1)
+    ox0 = max(0, x_min - outer_pad)
+    ox1 = min(w_roi, x_max + outer_pad + 1)
+    outer_m = ~mask[oy0:oy1, ox0:ox1]
+    outer_m[(py0 - oy0):(py1 - oy0), (px0 - ox0):(px1 - ox0)] = False
+    if outer_m.any():
+      outer_y = float(np.median(y_roi[oy0:oy1, ox0:ox1][outer_m]))
+    else:
+      outer_y = ring_y
+
+    # 3. Local background median at the same elevation (excluding outer bloom box)
+    by0 = max(0, y_min - bg_pad_y)
+    by1 = min(h_roi, y_max + bg_pad_y + 1)
+    bx0 = max(0, x_min - bg_pad_x)
+    bx1 = min(w_roi, x_max + bg_pad_x + 1)
+    bg_m = ~mask[by0:by1, bx0:bx1]
+    bg_m[(oy0 - by0):(oy1 - by0), (ox0 - bx0):(ox1 - bx0)] = False
+    bg_sub_y = y_roi[by0:by1:2, bx0:bx1:2]
+    bg_sub_m = bg_m[::2, ::2]
+    if bg_sub_m.any():
+      local_bg_y = float(np.median(bg_sub_y[bg_sub_m]))
+    elif bg_m.any():
+      local_bg_y = float(np.median(y_roi[by0:by1, bx0:bx1][bg_m]))
+    else:
+      local_bg_y = outer_y
+
+    fill_ratio = float(area) / float(max(1, bw_px * bh_px))
 
     raw_blobs.append((
       (x0_px + cx_px) / full_w,
@@ -227,6 +270,9 @@ def _extract_blobs(
       float(vv.mean()),
       ring_y,
       ring_u,
+      outer_y,
+      local_bg_y,
+      fill_ratio,
     ))
 
   raw_blobs.sort(key=lambda b: (b[5], b[4]), reverse=True)
@@ -359,10 +405,15 @@ class HbaVisionDetector:
     noncar_count = 0
     large_canopy_area = 0
 
-    for cx, cy, bw, bh, area, peak_y, mean_y, mean_u, mean_v, ring_y, ring_u in raw_bright:
+    for cx, cy, bw, bh, area, peak_y, mean_y, mean_u, mean_v, ring_y, ring_u, outer_y, local_bg_y, fill_ratio in raw_bright:
       dy = cy - horizon_y  # <0 above horizon, >0 below horizon
       road_cx = self._road_center_x_at_y(cy, horizon_y, vp_x, road_curvature)
       dx = cx - road_cx  # <0 left (oncoming lane in RHT), >0 right (ego shoulder)
+
+      # Range-invariant & asphalt-invariant optical bloom metrics
+      ring_excess = ring_y - local_bg_y
+      outer_excess = outer_y - local_bg_y
+      global_outer_excess = outer_y - ambient_luma
 
       # Corridor half-width expands with proximity below horizon (perspective projection)
       depth_expand = max(0.0, dy) * 1.45
@@ -453,34 +504,62 @@ class HbaVisionDetector:
         kind = "porch"
       elif on_road_plane and in_road_x and is_headlight_chroma:
         # Inside road corridor on/near road plane with headlight chroma!
-        # 0. Own high beams lighting up close painted white fog line / road surface (<35 m ahead, dy > +0.055)
-        #    A real oncoming headlight at <35 m is blazingly saturated (peak_y >= 242, area >= 10*scale).
+        # 0. Own high beams lighting up close painted white fog line / right-shoulder post (<45 m ahead)
+        #    A real oncoming headlight at <45 m is blazingly saturated with strong outer bloom.
         if dy > 0.055 and (peak_y < 242.0 or area < int(10 * scale)):
           noncar_count += 1
           kind = "porch"
-        # 1. Tall/square sharp-bordered retroreflective road sign (chevrons, speed limits, diamonds, mileposts)
-        elif ang_ar >= 1.02 and ring_y < 92.0 and (dx > 0.0 or dy < -0.004):
+        elif dy > 0.032 and dx > 0.032 and (peak_y < 244.0 or outer_excess < 18.0 or area < int(12 * scale)):
+          # Close right-shoulder white reflector/post on fog line (real car <45m in right lane blazes >244 + huge bloom)
+          noncar_count += 1
+          kind = "sign_white"
+        # 1. Small/medium sharp non-blooming white roadside reflector / delineator post / text-split sign fragment
+        #    Real oncoming headlights cast isotropic 360-deg optical bloom (outer median >= +10..+75 above sky);
+        #    passive white reflectors, stacked signs & gantry plaques have dark median outside their sharp edge.
+        elif (
+          area <= int(22 * scale)
+          and outer_excess < 7.5
+          and global_outer_excess < 9.5
+          and (ring_excess < 58.0 or dx > 0.005 or dy < -0.005)
+        ):
+          noncar_count += 1
+          kind = "sign_white"
+        # 2. Tall/square sharp-bordered retroreflective road sign (chevrons, speed limits, diamonds, mileposts)
+        elif ang_ar >= 0.96 and (ring_y < 92.0 or outer_excess < 10.5) and (dx > 0.0 or dy < -0.004):
           noncar_count += 1
           kind = "sign_yellow" if mean_u < 112.0 else "sign_white"
-        # 2. Large sharp-edged signboard/panel without optical headlight bloom (never drop oncoming-lane headlights!)
+        # 3. Medium/large sharp-edged white rectangular signboard (SPEED LIMIT / ONE WAY / regulatory sign)
+        #    without isotropic outer optical bloom (never drops real blooming oncoming headlights!)
+        elif (
+          (outer_excess < 10.5 and global_outer_excess < 12.5)
+          and (
+            area >= int(14 * scale)
+            or (area >= int(8 * scale) and (dx > 0.012 or dy < -0.006 or fill_ratio >= 0.70))
+          )
+        ):
+          noncar_count += 1
+          kind = "sign_white"
         elif ring_y < 85.0 and (
           (area >= int(80 * scale))
           or (area >= int(24 * scale) and (dx > 0.015 or dy < -0.015))
         ):
           noncar_count += 1
           kind = "sign_white"
-        # 3. Self-reflection onset: high beams JUST snapped on and a non-blooming right-side reflector appeared
+        # 4. Self-reflection onset: high beams JUST snapped on and a non-blooming right-side reflector appeared
         elif (
           self._high_beam_onset_frames > 0
-          and dx > 0.025
-          and ring_y < 95.0
+          and dx > 0.020
+          and (ring_y < 95.0 or outer_excess < 14.0)
           and not any(abs(cx - px) < 0.03 and abs(cy - py) < 0.025 for px, py in self._pre_high_beam_bright_locs)
         ):
           noncar_count += 1
           kind = "sign_white"
         else:
           kind = "headlight"
-          blob = LightBlob(cx, cy, bw, bh, area, peak_y, mean_y, mean_u, mean_v, ring_y, ring_u, kind)
+          blob = LightBlob(
+            cx, cy, bw, bh, area, peak_y, mean_y, mean_u, mean_v,
+            ring_y, ring_u, kind, outer_y, local_bg_y, fill_ratio,
+          )
           headlight_candidates.append((blob, dx, ang_ar))
           classified.append(blob)
           continue
@@ -489,12 +568,15 @@ class HbaVisionDetector:
         if kind == "porch":
           noncar_count += 1
 
-      classified.append(LightBlob(cx, cy, bw, bh, area, peak_y, mean_y, mean_u, mean_v, ring_y, ring_u, kind))
+      classified.append(LightBlob(
+        cx, cy, bw, bh, area, peak_y, mean_y, mean_u, mean_v,
+        ring_y, ring_u, kind, outer_y, local_bg_y, fill_ratio,
+      ))
 
     overhead_count = len(overhead_locs)
 
     # Process red taillight blobs (strictly inside road corridor + road plane)
-    for cx, cy, bw, bh, area, peak_y, mean_y, mean_u, mean_v, ring_y, ring_u in raw_red:
+    for cx, cy, bw, bh, area, peak_y, mean_y, mean_u, mean_v, ring_y, ring_u, outer_y, local_bg_y, fill_ratio in raw_red:
       dy = cy - horizon_y
       road_cx = self._road_center_x_at_y(cy, horizon_y, vp_x, road_curvature)
       dx = cx - road_cx
@@ -509,16 +591,22 @@ class HbaVisionDetector:
         if dx > 0.045 and dy < -0.008 and area < int(18 * scale):
           noncar_count += 1
           continue
-        blob = LightBlob(cx, cy, bw, bh, area, peak_y, mean_y, mean_u, mean_v, ring_y, ring_u, "taillight")
+        blob = LightBlob(
+          cx, cy, bw, bh, area, peak_y, mean_y, mean_u, mean_v,
+          ring_y, ring_u, "taillight", outer_y, local_bg_y, fill_ratio,
+        )
         taillight_candidates.append((blob, dx))
         classified.append(blob)
 
-    # Pair detection for oncoming headlights (horizontal pair at same elevation -> 100% confirmed vehicle!)
+    # Pair detection for oncoming headlights (horizontal pair at same elevation -> confirmed vehicle!)
     has_headlight_pair = False
     for i in range(len(headlight_candidates)):
-      a = headlight_candidates[i][0]
+      a, dx_a, _ = headlight_candidates[i]
       for j in range(i + 1, len(headlight_candidates)):
-        b = headlight_candidates[j][0]
+        b, dx_b, _ = headlight_candidates[j]
+        # Never pair two blobs sitting wholly off to the right shoulder (roadside reflector pairs / sign fragments)
+        if dx_a > 0.045 and dx_b > 0.045:
+          continue
         sep_x = abs(a.cx - b.cx)
         sep_y = abs(a.cy - b.cy)
         if 0.006 <= sep_x <= 0.28 and sep_y <= 0.020:
@@ -534,7 +622,7 @@ class HbaVisionDetector:
     for b, dx, ang_ar in headlight_candidates:
       dy = b.cy - horizon_y
       depth_expand = max(0.0, dy) * 1.45
-      in_oncoming_lane = dx <= (0.035 + depth_expand * 0.55)
+      in_oncoming_lane = dx <= (0.028 + depth_expand * 0.42)
       best_hits = 1
       for px, py, phits in self._prev_corridor_tracks:
         if abs(b.cx - px) <= 0.035 and abs(b.cy - py) <= 0.025:
@@ -544,7 +632,16 @@ class HbaVisionDetector:
       if best_hits >= 2 and in_oncoming_lane and dy >= -0.022 and b.peak_y >= 220.0:
         persistent_corridor_headlight = True
       # Intense blooming active emitter -> dim immediately on frame 1 (even single headlight on right curve!)
-      if b.peak_y >= 242.0 and b.ring_y >= 95.0 and b.area_px >= int(6 * scale) and ang_ar <= 0.96:
+      b_outer_excess = b.outer_y - b.local_bg_y
+      b_global_outer = b.outer_y - ambient_luma
+      if (
+        b.peak_y >= 242.0
+        and b.ring_y >= 95.0
+        and b_outer_excess >= 10.0
+        and b_global_outer >= 12.0
+        and b.area_px >= int(6 * scale)
+        and ang_ar <= 0.96
+      ):
         bright_single_headlight = True
     self._prev_corridor_tracks = new_tracks
 
