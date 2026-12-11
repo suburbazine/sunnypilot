@@ -156,6 +156,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       self.a_cruise = a_ego
       self.accel_boost.reset()
       self.curve_speed.reset()
+      self.tbox_advisor.reset()
+      self.tbox_headway_add_s = 0.0
 
     # Prevent divergence, smooth in current v_ego
     v_filt = self.v_desired_filter.update(v_ego)
@@ -172,10 +174,10 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.mpc.set_weights(prev_accel_constraint, personality=personality)
     if self._openpilot_long:
       self.mpc.set_cur_state(self.v_desired_filter.x, self.output_a_target)
-      self.mpc.update(sm['modelV2'], sm['radarState'], personality=personality)
+      self.mpc.update(sm['modelV2'], sm['radarState'], personality=personality, t_follow_offset=self.tbox_headway_add_s)
     else:
       self.mpc.set_cur_state(v_ego, CS.aEgo)
-      self.mpc.update(None, sm['radarState'], personality=personality)
+      self.mpc.update(None, sm['radarState'], personality=personality, t_follow_offset=self.tbox_headway_add_s)
 
     np.dot(_MPC_TRAJ_MAT, self.mpc.v_solution, out=self.v_desired_trajectory)
     np.dot(_MPC_TRAJ_MAT, self.mpc.a_solution, out=self.a_desired_trajectory)

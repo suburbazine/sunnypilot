@@ -14,6 +14,7 @@ import json
 import logging
 import socket
 import struct
+import time
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -28,6 +29,14 @@ from openpilot.sunnypilot.ar_bridge.protocol import (
   GopCache,
   build_discovery_beacon,
   finalize_telemetry_for_camera,
+)
+from openpilot.sunnypilot.ar_bridge.tbox_assist_ipc import (
+  STALE_TIMEOUT_S,
+  TBOX_ASSIST_PATH,
+  TboxAssistMsg,
+  clear_tbox_assist,
+  parse_tbox_assist_message,
+  write_tbox_assist,
 )
 
 logger = logging.getLogger("ar_bridge")
@@ -346,6 +355,7 @@ class ArBridgeServer:
     beacon_port: int | None = None,
     enable_discovery: bool = True,
     write_timeout_s: float = DEFAULT_WRITE_TIMEOUT_S,
+    tbox_assist_path: str = TBOX_ASSIST_PATH,
   ) -> None:
     self.host = host
     self.ws_port = ws_port
@@ -360,11 +370,13 @@ class ArBridgeServer:
     self._beacon_port_override = beacon_port
     self.enable_discovery = enable_discovery
     self.write_timeout_s = write_timeout_s
+    self.tbox_assist_path = tbox_assist_path
 
     self.gop_caches: dict[str, GopCache] = {cam: GopCache() for cam in CAMERA_NAMES}
     self._clients: set[ArWsClient] = set()
     self._client_tasks: set[asyncio.Task[Any]] = set()
     self._last_telemetry_base: dict[str, Any] | None = None
+    self._last_tbox_assist: TboxAssistMsg | None = None
 
     self._tcp_server: asyncio.AbstractServer | None = None
     self._udp_transport: asyncio.DatagramTransport | None = None
@@ -385,12 +397,30 @@ class ArBridgeServer:
       cache.clear()
 
   def health_payload(self) -> dict[str, Any]:
+    tbox_health: dict[str, Any] | None = None
+    last = self._last_tbox_assist
+    if last is not None:
+      age_ms = max(0, int(round((time.monotonic() - last.mono_time) * 1000.0)))
+      tbox_health = {
+        "seq": last.seq,
+        "ageMs": age_ms,
+        "stale": age_ms > int(STALE_TIMEOUT_S * 1000),
+        "reason": last.advisory_reason,
+        "speedCapMps": round(last.recommended_speed_cap_mps, 3),
+        "headwayAddSec": round(last.recommended_headway_add_s, 3),
+        "trafficLight": last.traffic_light_name,
+        "emergencyVehicle": last.emergency_vehicle,
+        "workZone": last.work_zone,
+        "signSpeedLimitMph": last.sign_speed_limit_mph,
+        "signWorkZone": last.sign_work_zone,
+      }
     return {
       "ok": True,
       "proto": PROTO_VERSION,
       "started": bool(self.started),
       "clients": len(self._clients),
       "cameras": {cam: self.gop_caches[cam].stats() for cam in CAMERA_NAMES},
+      "tboxAssist": tbox_health,
     }
 
   def beacon_bytes(self) -> bytes:
@@ -510,6 +540,9 @@ class ArBridgeServer:
       self._tcp_server.close()
       await self._tcp_server.wait_closed()
       self._tcp_server = None
+
+    clear_tbox_assist(self.tbox_assist_path)
+    self._last_tbox_assist = None
 
   async def _beacon_loop(self) -> None:
     target_port = self._beacon_port_override if self._beacon_port_override is not None else self.discovery_port
@@ -729,6 +762,21 @@ class ArBridgeServer:
     if cmd == "ping":
       reply = {"type": "pong", "t": msg.get("t")}
       client.enqueue_control(encode_ws_frame(WS_OP_TEXT, _json_dumps_bytes(reply)))
+      return
+
+    if cmd == "tbox_assist":
+      parsed = parse_tbox_assist_message(msg)
+      if parsed is None:
+        return
+      self._last_tbox_assist = parsed
+      write_tbox_assist(parsed, path=self.tbox_assist_path)
+      ack = {
+        "type": "tbox_assist_ack",
+        "seq": parsed.seq,
+        "advisoryReason": parsed.advisory_reason,
+        "speedCapMps": round(parsed.recommended_speed_cap_mps, 3),
+      }
+      client.enqueue_control(encode_ws_frame(WS_OP_TEXT, _json_dumps_bytes(ack)))
       return
 
     if cmd == "set_camera":

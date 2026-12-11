@@ -10,6 +10,7 @@ from openpilot.cereal import messaging, custom
 from openpilot.common.params import Params
 from openpilot.common.realtime import DT_MDL
 from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
+from openpilot.sunnypilot.ar_bridge.tbox_advisor import check_tbox_green_light_trigger
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 
 GREEN_LIGHT_X_THRESHOLD = 30
@@ -83,6 +84,8 @@ class E2EAlertsHelper:
         self.green_light_trigger_timer = 0
 
       if self.green_light_trigger_timer * DT_MDL > TRIGGER_TIMER_THRESHOLD:
+        green_light_trigger = True
+      elif check_tbox_green_light_trigger(self.allowed):
         green_light_trigger = True
     elif self.green_light_state != E2EStates.ARMED:
       self.green_light_trigger_timer = 0

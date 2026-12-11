@@ -13,6 +13,7 @@ from openpilot.common.gps import get_gps_location_service
 from openpilot.common.params import Params
 from openpilot.common.realtime import DT_MDL
 from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD, get_sanitize_int_param
+from openpilot.sunnypilot.ar_bridge.tbox_advisor import resolve_tbox_speed_limit_supplement
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import LIMIT_MAX_MAP_DATA_AGE, LIMIT_ADAPT_ACC
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Policy, OffsetType
 
@@ -195,6 +196,12 @@ class SpeedLimitResolver:
     self.update_params()
 
     self.speed_limit, self.distance, self.source = self._resolve_limit_sources(sm)
+    tbox_limit, tbox_used = resolve_tbox_speed_limit_supplement(self.speed_limit)
+    if tbox_used:
+      self.speed_limit = tbox_limit
+      self.distance = 0.
+      if self.source == SpeedLimitSource.none:
+        self.source = SpeedLimitSource.car
     self.speed_limit_offset = self._get_speed_limit_offset()
 
     self.update_speed_limit_states()
