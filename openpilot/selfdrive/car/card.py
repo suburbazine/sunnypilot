@@ -9,6 +9,7 @@ import openpilot.cereal.messaging as messaging
 from openpilot.cereal import log, custom
 from opendbc.car.structs import car
 
+from openpilot.common.hardware.hw import Paths
 from openpilot.common.params import Params
 from openpilot.common.realtime import config_realtime_process, Priority, Ratekeeper
 from openpilot.common.swaglog import cloudlog, ForwardingHandler
@@ -54,6 +55,41 @@ except AttributeError:
 
 # forward
 carlog.addHandler(ForwardingHandler(cloudlog))
+
+
+def _disabled_ecus_shm_path() -> str:
+  return os.path.join(Paths.shm_path(), "openpilot_disabled_ecus" + os.environ.get("OPENPILOT_PREFIX", ""))
+
+
+def write_disabled_ecus_handoff(ecus: list[tuple[int, int, int | None]]) -> None:
+  """Publish UDS-disabled ECUs in shared memory so pandad can gracefully re-enable them on exit."""
+  path = _disabled_ecus_shm_path()
+  if not ecus:
+    try:
+      os.unlink(path)
+    except FileNotFoundError:
+      pass
+    except OSError:
+      cloudlog.exception("Failed removing disabled ECUs handoff file")
+    return
+
+  lines = []
+  for addr, bus, sub_addr in ecus:
+    if sub_addr is None:
+      lines.append(f"0x{int(addr):x}:{int(bus)}\n")
+    else:
+      lines.append(f"0x{int(addr):x}:{int(bus)}:0x{int(sub_addr):x}\n")
+  tmp_path = f"{path}.{os.getpid()}.tmp"
+  try:
+    with open(tmp_path, "w", encoding="ascii") as f:
+      f.writelines(lines)
+    os.replace(tmp_path, path)
+  except OSError:
+    cloudlog.exception("Failed writing disabled ECUs handoff file")
+    try:
+      os.unlink(tmp_path)
+    except OSError:
+      pass
 
 
 def obd_callback(params: Params) -> ObdCallback:
@@ -340,8 +376,9 @@ class Car:
       # Initialize CarInterface, once controls are ready
       # TODO: this can make us miss at least a few cycles when doing an ECU knockout
       self.CI.init(self.CP, self.CP_SP, *self.can_callbacks)
-      # signal pandad to switch to car safety mode
-      self.params.put_bool("ControlsReady", True)
+      write_disabled_ecus_handoff(self.CI.get_disabled_ecus(self.CP, self.CP_SP))
+      # signal pandad to switch to car safety mode immediately
+      self.params.put_bool("ControlsReady", True, block=True)
 
     if self.sm.alive['carControl']:
       # send car controls over can

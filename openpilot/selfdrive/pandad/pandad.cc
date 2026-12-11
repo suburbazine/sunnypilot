@@ -23,6 +23,11 @@
 
 ExitHandler do_exit;
 
+static void handle_sighup(int sig) {
+  (void)sig;
+  do_exit = true;
+}
+
 bool process_mads_heartbeat(SubMaster *sm) {
   const auto &mads = (*sm)["selfdriveStateSP"].getSelfdriveStateSP().getMads();
   return sm->allAliveAndValid({"selfdriveStateSP"}) && mads.getEnabled();
@@ -59,18 +64,18 @@ Panda *connect(std::string serial) {
   return panda.release();
 }
 
-void can_send_thread(Panda *panda, bool fake_send) {
+void can_send_thread(Panda *panda, bool fake_send, std::atomic<bool> *pause_send) {
   util::set_thread_name("pandad_can_send");
 
   AlignedBuffer aligned_buf;
   std::unique_ptr<SubSocket> subscriber(SubSocket::create("sendcan", false, services.at("sendcan").queue_size));
   assert(subscriber != NULL);
-  subscriber->setTimeout(100);
+  subscriber->setTimeout(10);
 
   // run as fast as messages come in
   while (!do_exit) {
     std::unique_ptr<Message> msg(subscriber->receive());
-    if (!msg) {
+    if (!msg || pause_send->load(std::memory_order_acquire)) {
       continue;
     }
 
@@ -165,7 +170,9 @@ void fill_panda_can_state(cereal::PandaState::PandaCanState::Builder &cs, const 
   cs.setCanCoreResetCnt(can_health.can_core_reset_cnt);
 }
 
-std::optional<bool> send_panda_states(PubMaster *pm, Panda *panda, bool is_onroad, bool spoofing_started, bool always_offroad) {
+std::optional<bool> send_panda_states(PubMaster *pm, Panda *panda, PandaSafety *panda_safety,
+                                      std::atomic<bool> *pause_send, bool engaged, bool fake_send,
+                                      bool is_onroad, bool spoofing_started, bool always_offroad) {
   // build msg
   MessageBuilder msg;
   auto evt = msg.initEvent();
@@ -206,7 +213,15 @@ std::optional<bool> send_panda_states(PubMaster *pm, Panda *panda, bool is_onroa
   // set safety mode to NO_OUTPUT when car is off or we're not onroad. ELM327 is an alternative if we want to leverage athenad/connect
   bool should_close_relay = !ignition_local || !is_onroad;
   if (should_close_relay && (health.safety_mode_pkt != (uint8_t)(cereal::CarParams::SafetyModel::NO_OUTPUT))) {
-    panda->set_safety_model(cereal::CarParams::SafetyModel::NO_OUTPUT);
+    if (!engaged && panda_safety->hasDisabledEcus()) {
+      pause_send->store(true, std::memory_order_release);
+      util::sleep_for(2);
+      panda_safety->reEnableDisabledEcus(fake_send);
+      panda->set_safety_model(cereal::CarParams::SafetyModel::NO_OUTPUT);
+      pause_send->store(false, std::memory_order_release);
+    } else {
+      panda->set_safety_model(cereal::CarParams::SafetyModel::NO_OUTPUT);
+    }
   }
 
   auto ps = pss[0];
@@ -258,8 +273,11 @@ void send_peripheral_state(Panda *panda, PubMaster *pm) {
   pm->send("peripheralState", msg);
 }
 
-void process_panda_state(Panda *panda, PubMaster *pm, bool engaged, bool engaged_mads, bool is_onroad, bool spoofing_started, bool always_offroad) {
-  auto ignition_opt = send_panda_states(pm, panda, is_onroad, spoofing_started, always_offroad);
+void process_panda_state(Panda *panda, PubMaster *pm, PandaSafety *panda_safety,
+                         std::atomic<bool> *pause_send, bool engaged, bool engaged_mads,
+                         bool fake_send, bool is_onroad, bool spoofing_started, bool always_offroad) {
+  auto ignition_opt = send_panda_states(pm, panda, panda_safety, pause_send, engaged, fake_send,
+                                        is_onroad, spoofing_started, always_offroad);
   if (!ignition_opt) {
     LOGE("Failed to get ignition_opt");
     return;
@@ -355,7 +373,8 @@ void pandad_run(Panda *panda) {
   const bool fake_send = getenv("FAKESEND") != nullptr;
 
   // Start helper thread for event-driven sendcan.
-  std::thread send_thread(can_send_thread, panda, fake_send);
+  std::atomic<bool> pause_can_send{false};
+  std::thread send_thread(can_send_thread, panda, fake_send, &pause_can_send);
 
   RateKeeper rk("pandad", 100);
   SubMaster sm({"selfdriveState", "deviceState", "selfdriveStateSP"});
@@ -369,6 +388,11 @@ void pandad_run(Panda *panda) {
   // Main loop: receive CAN first, then process lower priority panda and peripheral state.
   while (!do_exit) {
     can_recv(panda, &pm);
+
+    // Fast startup poll (50 Hz) while waiting on ControlsReady right after disable_ecu()
+    if (rk.frame() % 2 == 0 && is_onroad && panda_safety.isWaitingForControls()) {
+      panda_safety.configureSafetyMode(is_onroad);
+    }
 
     // Process peripheral state at 20 Hz
     if (rk.frame() % 5 == 0) {
@@ -384,7 +408,8 @@ void pandad_run(Panda *panda) {
       }
       engaged_mads = process_mads_heartbeat(&sm);
       always_offroad = panda_safety.getOffroadMode();
-      process_panda_state(panda, &pm, engaged, engaged_mads, is_onroad, spoofing_started, always_offroad);
+      process_panda_state(panda, &pm, &panda_safety, &pause_can_send, engaged, engaged_mads,
+                          fake_send, is_onroad, spoofing_started, always_offroad);
       panda_safety.configureSafetyMode(is_onroad);
     }
 
@@ -407,15 +432,22 @@ void pandad_run(Panda *panda) {
     rk.keepTime();
   }
 
-  // Close relay on exit to prevent a fault
+  pause_can_send.store(true, std::memory_order_release);
+  send_thread.join();
+
+  // Re-enable any UDS-disabled ECUs (e.g. SCC radar 0x7d0) and close relay on exit to prevent a fault
   if (is_onroad && !engaged) {
+    if (panda_safety.hasDisabledEcus()) {
+      panda_safety.reEnableDisabledEcus(fake_send);
+    }
     panda->set_safety_model(cereal::CarParams::SafetyModel::NO_OUTPUT);
   }
-
-  send_thread.join();
 }
 
 void pandad_main_thread(std::string serial) {
+#ifdef SIGHUP
+  std::signal(SIGHUP, handle_sighup);
+#endif
   if (serial.empty()) {
     auto serials = Panda::list();
 

@@ -197,8 +197,10 @@ def main() -> None:
   if os.getenv("PREPAREONLY") is not None:
     return
 
-  # SystemExit on sigterm
+  # SystemExit on sigterm / sighup (e.g. tmux kill-session on comma.service stop)
   signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(1))
+  if hasattr(signal, "SIGHUP"):
+    signal.signal(signal.SIGHUP, lambda signum, frame: sys.exit(1))
 
   try:
     manager_thread()

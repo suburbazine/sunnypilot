@@ -88,6 +88,9 @@ def main() -> None:
   process = None
   do_exit = False
   signal.signal(signal.SIGINT, signal_handler)
+  signal.signal(signal.SIGTERM, signal_handler)
+  if hasattr(signal, "SIGHUP"):
+    signal.signal(signal.SIGHUP, signal_handler)
 
   # check health for lost heartbeat
   try:
