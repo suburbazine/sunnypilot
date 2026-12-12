@@ -3,10 +3,10 @@ from openpilot.common.fast_math import interp
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.realtime import DT_MDL
 
-PLAN_GATE = (-0.5, 1.0)  # m/s the plan runs ahead of holding the current speed: no boost at 0.5 behind, full boost at 1 ahead
-_ACCEL_GATE_BP = (0.05, 0.25)  # only boost when model genuinely asks to accelerate; never push speed-hold or braking into gas
+PLAN_GATE = (-0.20, 0.60)  # m/s the plan runs ahead of holding the current speed: no boost while slowing, full boost at +0.6 ahead
+_ACCEL_GATE_BP = (0.00, 0.07)  # zero boost on coast/braking (<= 0.0); full boost by Chronos clear-road median (+0.07 m/s^2)
 _LEAD_DIST_GATE_BP = (18.0, 30.0)  # disable boost behind close leads (prevents surging into stop-and-go / offset traffic)
-_SPEED_GATE_BP = (1.5, 5.0)  # gently taper takeoff boost from standstill (3.4..11.2 mph)
+_SPEED_GATE_BP = (0.5, 3.0)  # gently taper takeoff boost from standstill (1.1..6.7 mph)
 _GATE_VALS = (0.0, 1.0)
 
 
@@ -14,11 +14,11 @@ def get_accel_boost(personality=log.LongitudinalPersonality.standard):
   # Inverted acceleration profile: careful/gentle in close follow (aggressive),
   # balanced in standard, and brisk/assertive in far follow (relaxed).
   if personality == log.LongitudinalPersonality.relaxed:
-    return 0.30, 0.22
+    return 0.65, 0.35
   elif personality == log.LongitudinalPersonality.standard:
-    return 0.15, 0.12
+    return 0.40, 0.22
   elif personality == log.LongitudinalPersonality.aggressive:
-    return 0.05, 0.05
+    return 0.18, 0.10
   else:
     raise NotImplementedError("Longitudinal personality not supported")
 
@@ -63,7 +63,7 @@ class AccelBoost:
       self.bias_filter.x = target_bias  # drop at once when a slowdown or lead appears
     self.bias_filter.update(target_bias)
 
-    # Never fight or attenuate model braking or speed-hold (<= 0.05)
+    # Never fight or attenuate model braking or zero-coast (<= 0.0)
     if output_a_target_e2e <= _ACCEL_GATE_BP[0]:
       self.bias_filter.x = 0.0
       return output_a_target_e2e

@@ -211,8 +211,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     boost_curve_gate = curve_offset if curve_offset != 0.0 else (-1.0 if (self.source in _CORNER_SOURCES and self.a_cruise < -0.1) else 0.0)
     lead_one = sm['radarState'].leadOne
     hard_brake_pred = bool(getattr(getattr(model_v2, 'meta', None), 'hardBrakePredicted', False))
-    urgent_brake_guard = self.fcw or hard_brake_pred or v_ego < 5.0 or (lead_one.present and lead_one.dRel < 15.0)
-    if urgent_brake_guard and (self.fcw or hard_brake_pred):
+    urgent_brake_guard = self.fcw or hard_brake_pred or output_should_stop_e2e or v_ego < 5.0 or (lead_one.present and lead_one.dRel < 15.0)
+    if self.fcw or hard_brake_pred or output_should_stop_e2e:
       self.accel_boost.reset()
     else:
       output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, boost_curve_gate)

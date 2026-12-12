@@ -74,12 +74,35 @@ class TestLongitudinalTune(OpenpilotTestCase):
       boosted = ab.update(sm, 0.30, 0.0)
     assert boosted > 0.60
 
-    # Steady speed-hold / slight coast (<= 0.05) and braking must NEVER receive positive boost
-    assert ab.update(sm, 0.01, 0.0) == 0.01
+    # Zero-coast (<= 0.0) and braking must NEVER receive positive boost
+    assert ab.update(sm, 0.0, 0.0) == 0.0
     assert ab.update(sm, -0.05, 0.0) == -0.05
     assert ab.update(sm, -0.11, 0.0) == -0.11
     assert ab.update(sm, -0.30, 0.0) == -0.30
     assert ab.update(sm, -3.50, 0.0) == -3.50
+
+  def test_accel_boost_responds_to_timid_chronos_highway_accel(self):
+    # Chronos at night often outputs +0.07 m/s^2 with plan_ahead=+0.75 m/s on open highway.
+    # AccelBoost must deliver crisp acceleration rather than starving at low positive mAcc.
+    ab = AccelBoost()
+    sm = _make_sm(LP.relaxed, v_ego=24.0, plan_v=24.75, lead_present=False)
+    boosted = 0.0
+    for _ in range(40):
+      boosted = ab.update(sm, 0.07, 0.0)
+    assert boosted > 0.65
+
+    # Standard personality should be moderate, aggressive (close follow) gentle
+    ab_std = AccelBoost()
+    sm_std = _make_sm(LP.standard, v_ego=24.0, plan_v=24.75, lead_present=False)
+    for _ in range(40):
+      b_std = ab_std.update(sm_std, 0.07, 0.0)
+    assert 0.38 < b_std < boosted
+
+    ab_agg = AccelBoost()
+    sm_agg = _make_sm(LP.aggressive, v_ego=24.0, plan_v=24.75, lead_present=False)
+    for _ in range(40):
+      b_agg = ab_agg.update(sm_agg, 0.07, 0.0)
+    assert 0.15 < b_agg < b_std
 
   def test_accel_boost_gated_on_close_lead_standstill_and_turning_lead_clear(self):
     ab = AccelBoost()
