@@ -308,13 +308,13 @@ class TestHba(unittest.TestCase):
     y[195:225, 345:405] = 32  # lit shoulder asphalt
     _draw_blob(y, u, v, 0.55, 0.545, 2, 2, 228, 128, 128)
 
-    for k in range(4):
+    for k in range(8):
       res = det.analyze_yuv(y, u, v, high_conversion_gain=True, exposure_pct=13.0, high_beam_currently_on=True)
       self.assertFalse(res.oncoming_vehicle)
       self.assertFalse(res.ambiguous_corridor_light)
       self.assertTrue(res.is_dark_road)
       out = ctrl.update(HbaInputs(10.0 + k * 0.25, 22.0, 0.0, True, True, True, False, 1, False, 999.0, res))
-      if k >= 3:
+      if k >= 6:
         self.assertEqual(out.desired_state, CMD_HIGH_BEAM)
         self.assertEqual(out.reason, HbaReason.OVERRIDE_FALSE_DIP)
 
@@ -504,6 +504,48 @@ class TestHba(unittest.TestCase):
     _draw_blob(y3, u3, v3, 0.656, 0.480, 2, 1, 225, 128, 92)
     res3 = det.analyze_yuv(y3, u3, v3, high_conversion_gain=True, exposure_pct=13.23)
     self.assertFalse(res3.urban_lit)
+
+  def test_controller_does_not_self_strobe_on_high_beam_sign_reflections(self):
+    from openpilot.sunnypilot.hba.detector import VisionDetection
+    ctrl = HbaController(mode=HbaMode.SUPPLEMENT)
+    # Simulate 06:14:44..06:14:58 feedback loop: when high=1, own beams illuminate signs (oh=2 or fleeting amb);
+    # when high=0, signs darken (oh=1, amb=False). Must NOT rapidly strobe ON/OFF!
+    flips = 0
+    prev = None
+    high_on = True
+    # Start in stock=2 HIGH
+    vis_clear = VisionDetection(False, False, False, False, True, 0, 2, 27.0, 0.5, 0.5)
+    out = ctrl.update(HbaInputs(10.0, 34.0, 0.0, True, True, True, False, 2, False, 999.0, vis_clear))
+    prev = out.desired_state
+    # Now stock=1 for 10 seconds while high=1 causes oh=2 sign reflections and occasional 0.2s amb blips
+    for step in range(1, 101):
+      t = 10.0 + step * 0.1
+      # If high beams are ON, signs reflect oh=2 (not urban_lit) and a brief 0.2s amb blip at step 20..21
+      if high_on:
+        amb = step in (20, 21)
+        vis = VisionDetection(False, False, amb, False, True, 2, 8, 27.0, 0.5, 0.5)
+      else:
+        vis = VisionDetection(False, False, False, False, True, 1, 2, 27.0, 0.5, 0.5)
+      out = ctrl.update(HbaInputs(t, 34.0, 0.0, True, True, high_on, False, 1, False, 999.0, vis))
+      if out.desired_state != prev:
+        flips += 1
+        prev = out.desired_state
+      high_on = out.desired_state == CMD_HIGH_BEAM
+    # Should stay rock-steady HIGH across oh=2 & 0.2s amb blip -> 0 flips!
+    self.assertEqual(flips, 0)
+    # Now simulate sustained 0.5s amb (real distant car) -> dims cleanly and stays LOW >= 4.0s (no rapid re-strobe!)
+    for step in range(101, 107):
+      t = 10.0 + step * 0.1
+      vis_amb = VisionDetection(False, False, True, False, True, 0, 2, 27.0, 0.5, 0.5)
+      out = ctrl.update(HbaInputs(t, 34.0, 0.0, True, True, high_on, False, 1, False, 999.0, vis_amb))
+      high_on = out.desired_state == CMD_HIGH_BEAM
+    self.assertEqual(out.desired_state, CMD_LOW_BEAM)
+    self.assertEqual(out.reason, HbaReason.STOCK_DIM_DEFER)
+    # 2.5s later with clear dark road & stock=1 -> MUST still stay LOW (respecting 4.0s MIN_LOW_BEAM_BEFORE_OVERRIDE_S)
+    for step in range(107, 132):
+      t = 10.0 + step * 0.1
+      out = ctrl.update(HbaInputs(t, 34.0, 0.0, True, True, False, False, 1, False, 999.0, vis_clear))
+      self.assertEqual(out.desired_state, CMD_LOW_BEAM)
 
 
 if __name__ == "__main__":
