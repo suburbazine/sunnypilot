@@ -97,6 +97,12 @@ def is_stock_model(started, params, CP: car.CarParams) -> bool:
 def mapd_ready(started: bool, params: Params, CP: car.CarParams) -> bool:
   return bool(os.path.exists(Paths.mapd_root()))
 
+def mando_ecs_enabled(started: bool, params: Params, CP: car.CarParams) -> bool:
+  return started and params.get_bool("MandoEcsEnabled")
+
+def mando_ecs_voice_enabled(started: bool, params: Params, CP: car.CarParams) -> bool:
+  return started and not CP.notCar and params.get_bool("MandoEcsEnabled") and params.get_bool("MandoEcsVoiceEnabled")
+
 def uploader_ready(started: bool, params: Params, CP: car.CarParams) -> bool:
   if not params.get_bool("OnroadUploads"):
     return only_offroad(started, params, CP)
@@ -183,6 +189,8 @@ procs += [
   PythonProcess("mapd_manager", "openpilot.sunnypilot.mapd.mapd_manager", always_run),
 
   PythonProcess("gps_fuser", "openpilot.sunnypilot.selfdrive.locationd.gps_fuser", only_onroad),
+  PythonProcess("mando_ecsd", "openpilot.sunnypilot.mando_ecs.mando_ecsd", mando_ecs_enabled),
+  PythonProcess("ecs_voiced", "openpilot.sunnypilot.mando_ecs.ecs_voiced", mando_ecs_voice_enabled),
 ]
 
 if os.path.exists("../../sunnypilot/sunnylink/uploader.py"):

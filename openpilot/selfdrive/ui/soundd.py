@@ -1,4 +1,6 @@
+from collections import deque
 import math
+import os
 import numpy as np
 import time
 import wave
@@ -15,6 +17,7 @@ from openpilot.system import micd
 from openpilot.common.hardware import HARDWARE
 
 from openpilot.sunnypilot.selfdrive.ui.quiet_mode import QuietMode
+from openpilot.sunnypilot.mando_ecs.can_bridge import ECS_SOUND_SOCK_PATH, EcsJsonReceiver
 
 SAMPLE_RATE = 48000
 SAMPLE_BUFFER = 4096 # (approx 100ms)
@@ -93,6 +96,39 @@ class Soundd(QuietMode):
 
     self.spl_filter_weighted = FirstOrderFilter(0, 2.5, FILTER_DT, initialized=False)
 
+    self.ecs_sounds: dict[str, np.ndarray] = {}
+    self.ecs_clip_queue: deque[str] = deque(maxlen=4)
+    self.current_ecs_clip: str | None = None
+    self.current_ecs_frame = 0
+    self.ecs_sound_rx: EcsJsonReceiver | None = None
+    self._load_ecs_sounds()
+
+  def _load_ecs_sounds(self):
+    ecs_dir = os.path.join(BASEDIR, "openpilot/selfdrive/assets/sounds/ecs")
+    if not os.path.isdir(ecs_dir):
+      return
+    for fn in os.listdir(ecs_dir):
+      if not fn.endswith(".wav"):
+        continue
+      try:
+        with wave.open(os.path.join(ecs_dir, fn), 'r') as wavefile:
+          if wavefile.getnchannels() == 1 and wavefile.getsampwidth() == 2 and wavefile.getframerate() == SAMPLE_RATE:
+            length = wavefile.getnframes()
+            samples = np.frombuffer(wavefile.readframes(length), dtype=np.int16).astype(np.float32) / (2**16 / 2)
+            peak = float(np.max(np.abs(samples))) if samples.size else 0.0
+            clip_name = fn[:-4]
+            if peak > 1e-4:
+              if clip_name == "wake":
+                # Pure chime: normalize directly to 95% full-scale
+                samples = samples * (0.95 / peak)
+              else:
+                # Spoken confirmation clips: gentle soft-limited loudness boost (~+7 dB RMS) for cabin clarity
+                drive = 2.4
+                samples = (np.tanh((samples / peak) * drive) / math.tanh(drive)) * 0.96
+            self.ecs_sounds[clip_name] = samples.astype(np.float32)
+      except Exception:
+        pass
+
   def load_sounds(self):
     self.loaded_sounds: dict[int, np.ndarray] = {}
 
@@ -132,6 +168,25 @@ class Soundd(QuietMode):
           self.current_alert = AudibleAlert.none
           self.pending_stop = False
           break
+      return ret * self.current_volume
+
+    if self.current_ecs_clip is None and self.ecs_clip_queue:
+      clip_name = self.ecs_clip_queue.popleft()
+      if clip_name in self.ecs_sounds:
+        self.current_ecs_clip = clip_name
+        self.current_ecs_frame = 0
+    if self.current_ecs_clip is not None:
+      clip_data = self.ecs_sounds[self.current_ecs_clip]
+      avail = clip_data.shape[0] - self.current_ecs_frame
+      n = min(avail, frames)
+      if n > 0:
+        ret[:n] = clip_data[self.current_ecs_frame:self.current_ecs_frame + n]
+        self.current_ecs_frame += n
+      if self.current_ecs_frame >= clip_data.shape[0]:
+        self.current_ecs_clip = None
+        self.current_ecs_frame = 0
+      # Play ECS voice cues at full MAX_VOLUME so spoken confirmations are always clear in cabin
+      return ret * MAX_VOLUME
 
     return ret * self.current_volume
 
@@ -186,33 +241,44 @@ class Soundd(QuietMode):
     micd.patch_sounddevice(sd)
 
     sm = messaging.SubMaster(['selfdriveState', 'selfdriveStateSP', 'soundPressure'])
+    self.ecs_sound_rx = EcsJsonReceiver(ECS_SOUND_SOCK_PATH)
 
-    with self.get_stream(sd) as stream:
-      rk = Ratekeeper(20)
+    try:
+      with self.get_stream(sd) as stream:
+        rk = Ratekeeper(20)
 
-      cloudlog.info(f"soundd stream started: {stream.samplerate=} {stream.channels=} {stream.dtype=} {stream.device=}, {stream.blocksize=}")
-      while True:
-        sm.update(0)
+        cloudlog.info(f"soundd stream started: {stream.samplerate=} {stream.channels=} {stream.dtype=} {stream.device=}, {stream.blocksize=}")
+        while True:
+          sm.update(0)
 
-        self.load_param()
+          self.load_param()
 
-        # freeze volume during alerts to avoid mic feedback increasing volume
-        if sm.updated['soundPressure']:
-          self.spl_filter_weighted.update(sm["soundPressure"].soundPressureWeightedDb)
-          if self.current_alert == AudibleAlert.none:
-            self.current_volume = self.calculate_volume(float(self.spl_filter_weighted.x))
+          if self.ecs_sound_rx is not None:
+            for req in self.ecs_sound_rx.drain():
+              clip = req.get("clip")
+              if isinstance(clip, str) and clip in self.ecs_sounds:
+                self.ecs_clip_queue.append(clip)
 
-        self.get_audible_alert(sm)
+          # freeze volume during alerts or ECS voice clips to avoid mic feedback increasing volume
+          if sm.updated['soundPressure']:
+            self.spl_filter_weighted.update(sm["soundPressure"].soundPressureWeightedDb)
+            if self.current_alert == AudibleAlert.none and self.current_ecs_clip is None:
+              self.current_volume = self.calculate_volume(float(self.spl_filter_weighted.x))
 
-        # Ramp up immediate warning sounds over 4s
-        if self.current_alert in RAMP_ALERTS:
-          elapsed = time.monotonic() - self.ramp_start_time
-          ramp_vol = float(np.interp(elapsed, [0, ALERT_RAMP_TIME], [self.ramp_start_volume, MAX_VOLUME]))
-          self.current_volume = max(self.current_volume, ramp_vol)
+          self.get_audible_alert(sm)
 
-        rk.keep_time()
+          # Ramp up immediate warning sounds over 4s
+          if self.current_alert in RAMP_ALERTS:
+            elapsed = time.monotonic() - self.ramp_start_time
+            ramp_vol = float(np.interp(elapsed, [0, ALERT_RAMP_TIME], [self.ramp_start_volume, MAX_VOLUME]))
+            self.current_volume = max(self.current_volume, ramp_vol)
 
-        assert stream.active
+          rk.keep_time()
+
+          assert stream.active
+    finally:
+      if self.ecs_sound_rx is not None:
+        self.ecs_sound_rx.close()
 
 
 def main():
