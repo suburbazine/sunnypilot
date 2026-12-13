@@ -13,6 +13,7 @@ import math
 import os
 import socket
 import struct
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -42,6 +43,7 @@ from openpilot.sunnypilot.ar_bridge.protocol import (
   compute_calib_transform,
   extract_telemetry_base,
   pack_video_frame,
+  read_mando_radar_ext,
   unpack_video_frame,
 )
 from openpilot.sunnypilot.ar_bridge.ws_server import (
@@ -450,7 +452,7 @@ class TestCalibrationAndTelemetry(unittest.TestCase):
     sm.seen["radarTracks"] = True
     sm.valid = {"radarTracks": True}
 
-    telem = build_telemetry(sm, cam="wide", hba_status=(False, False, "NONE"))
+    telem = build_telemetry(sm, cam="wide", hba_status=(False, False, "NONE"), radar_ext={})
     self.assertTrue(telem["radarAvailable"])
     self.assertEqual(telem["radarErrors"], [])
     tracks = telem["radarTracks"]
@@ -464,6 +466,9 @@ class TestCalibrationAndTelemetry(unittest.TestCase):
       "aRel": 0.3,
       "yvRel": -0.42,
       "leadIndex": -1,
+      "rcs": None,
+      "state": 0,
+      "state2": 0,
     })
     self.assertEqual(tracks[1], {
       "trackId": 101,
@@ -474,15 +479,59 @@ class TestCalibrationAndTelemetry(unittest.TestCase):
       "aRel": 0.0,
       "yvRel": 0.0,
       "leadIndex": 0,
+      "rcs": None,
+      "state": 0,
+      "state2": 0,
     })
     self.assertEqual(tracks[2]["leadIndex"], 1)
+
+    # Mando extended metadata via /dev/shm MRDE v1 binary IPC enriches rcs, state, state2, and aRel fallback
+    with tempfile.TemporaryDirectory() as tmp:
+      ext_path = os.path.join(tmp, "mando_radar_ext")
+      try:
+        from opendbc.car.hyundai.radar_ext_ipc import write_mando_radar_ext
+        write_mando_radar_ext(
+          [
+            (101, 14, 3, 3, 2, -1.36),
+            (202, -4, 4, 0, 9, -0.50),
+          ],
+          path=ext_path,
+          mono_time=500.0,
+        )
+      except ModuleNotFoundError:
+        payload = bytearray(struct.pack("<4sBdB", b"MRDE", 1, 500.0, 2))
+        payload += struct.pack("<QbBBBf", 101, 14, 3, 3, 2, -1.36)
+        payload += struct.pack("<QbBBBf", 202, -4, 4, 0, 9, -0.50)
+        with open(ext_path, "wb") as f:
+          f.write(payload)
+
+      parsed_ext = read_mando_radar_ext(now=500.1, path=ext_path)
+      self.assertIsNotNone(parsed_ext)
+      self.assertIsNone(read_mando_radar_ext(now=501.0, path=ext_path, max_age_s=0.6))
+
+      telem_ext = build_telemetry(sm, cam="wide", hba_status=(False, False, "NONE"), radar_ext=parsed_ext)
+      ext_by_id = {tr["trackId"]: tr for tr in telem_ext["radarTracks"]}
+      # Track 101 had no pt.aRel -> falls back to Mando REL_ACCEL (-1.36)
+      self.assertEqual(ext_by_id[101]["rcs"], 14)
+      self.assertEqual(ext_by_id[101]["state"], 3)
+      self.assertEqual(ext_by_id[101]["state2"], 3)
+      self.assertAlmostEqual(ext_by_id[101]["aRel"], -1.36, places=2)
+      # Track 202 already had pt.aRel=-0.12 -> preserves non-zero RadarPoint.aRel
+      self.assertEqual(ext_by_id[202]["rcs"], -4)
+      self.assertEqual(ext_by_id[202]["state"], 4)
+      self.assertEqual(ext_by_id[202]["state2"], 0)
+      self.assertAlmostEqual(ext_by_id[202]["aRel"], -0.12, places=2)
+      # Track 303 not in ext snapshot -> rcs=None, state=0, state2=0
+      self.assertIsNone(ext_by_id[303]["rcs"])
+      self.assertEqual(ext_by_id[303]["state"], 0)
+      self.assertEqual(ext_by_id[303]["state2"], 0)
 
     # Cap at 32 nearest tracks
     sm.data["radarTracks"] = SimpleNamespace(
       errors=SimpleNamespace(canError=False, radarFault=False, wrongConfig=False, radarUnavailableTemporary=False),
       points=[SimpleNamespace(trackId=i, dRel=float(5 + i), yRel=0.0, vRel=0.0) for i in range(40)],
     )
-    telem_capped = build_telemetry(sm, cam="wide", hba_status=(False, False, "NONE"))
+    telem_capped = build_telemetry(sm, cam="wide", hba_status=(False, False, "NONE"), radar_ext={})
     self.assertEqual(len(telem_capped["radarTracks"]), 32)
     self.assertEqual(telem_capped["radarTracks"][0]["trackId"], 0)
     self.assertEqual(telem_capped["radarTracks"][-1]["trackId"], 31)
@@ -491,7 +540,7 @@ class TestCalibrationAndTelemetry(unittest.TestCase):
     sm.data["radarTracks"].errors = SimpleNamespace(
       canError=True, radarFault=False, wrongConfig=False, radarUnavailableTemporary=False,
     )
-    telem_err = build_telemetry(sm, cam="wide", hba_status=(False, False, "NONE"))
+    telem_err = build_telemetry(sm, cam="wide", hba_status=(False, False, "NONE"), radar_ext={})
     self.assertFalse(telem_err["radarAvailable"])
     self.assertEqual(telem_err["radarErrors"], ["canError"])
     self.assertEqual(telem_err["radarTracks"], [])
@@ -501,14 +550,14 @@ class TestCalibrationAndTelemetry(unittest.TestCase):
       canError=False, radarFault=False, wrongConfig=False, radarUnavailableTemporary=False,
     )
     sm.data["carParams"] = SimpleNamespace(carFingerprint="KIA_STINGER", radarUnavailable=True)
-    telem_unavail = build_telemetry(sm, cam="wide", hba_status=(False, False, "NONE"))
+    telem_unavail = build_telemetry(sm, cam="wide", hba_status=(False, False, "NONE"), radar_ext={})
     self.assertFalse(telem_unavail["radarAvailable"])
     self.assertEqual(telem_unavail["radarErrors"], [])
     self.assertEqual(telem_unavail["radarTracks"], [])
 
     # Health payload reflects native radar availability & track count
     sm.data["carParams"] = SimpleNamespace(carFingerprint="KIA_STINGER", radarUnavailable=False)
-    base = extract_telemetry_base(sm, hba_status=(False, False, "NONE"))
+    base = extract_telemetry_base(sm, hba_status=(False, False, "NONE"), radar_ext={})
     server = ArBridgeServer(host="127.0.0.1", ws_port=0, discovery_port=0, enable_discovery=False)
     server.on_telemetry_base(base)
     health = server.health_payload()
@@ -976,6 +1025,7 @@ class TestDaemonPumpAndProcessConfig(unittest.TestCase):
       server=server,
       drain_sock_fn=_mock_drain,
       hba_reader=lambda _now: (True, False, "LOW_SPEED"),
+      radar_ext_reader=lambda _now: {101: (12, 3, 3, 0, -0.84)},
     )
 
     # Onroad tick: ingests video into GopCache and extracts modelV2-synced telemetry

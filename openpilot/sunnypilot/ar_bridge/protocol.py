@@ -54,6 +54,17 @@ _RADAR_ERROR_FLAGS: tuple[str, ...] = (
   "radarUnavailableTemporary",
 )
 
+# Extended Mando front radar /dev/shm IPC (matches opendbc.car.hyundai.radar_ext_ipc MRDE v1)
+MANDO_RADAR_EXT_PATH = "/dev/shm/mando_radar_ext"
+_MANDO_EXT_MAGIC = b"MRDE"
+_MANDO_EXT_VERSION = 1
+_MANDO_EXT_HDR_FMT = "<4sBdB"
+_MANDO_EXT_REC_FMT = "<QbBBBf"
+_MANDO_EXT_HDR_SIZE = struct.calcsize(_MANDO_EXT_HDR_FMT)
+_MANDO_EXT_REC_SIZE = struct.calcsize(_MANDO_EXT_REC_FMT)
+_MANDO_EXT_MAX_TRACKS = 32
+_MANDO_EXT_STALE_TIMEOUT_S = 0.6
+
 # Device frame (x=forward, y=right, z=down) -> View frame (x=right, y=down, z=forward)
 _VIEW_FROM_DEVICE: tuple[tuple[float, float, float], ...] = (
   (0.0, 1.0, 0.0),
@@ -638,13 +649,55 @@ def _extract_leads(sm: Any, v_ego: float) -> list[dict[str, Any]]:
   return leads
 
 
+def read_mando_radar_ext(
+  now: float | None = None,
+  *,
+  path: str = MANDO_RADAR_EXT_PATH,
+  max_age_s: float = _MANDO_EXT_STALE_TIMEOUT_S,
+) -> dict[int, tuple[int, int, int, int, float]] | None:
+  """Read extended Mando front radar per-track metadata from `/dev/shm` IPC safely.
+
+  Returns `{track_id: (rcs_dbsm, state, state2, slot, rel_accel)}` or `None` when absent,
+  stale, or corrupt. Pure stdlib (matches `opendbc.car.hyundai.radar_ext_ipc` MRDE v1).
+  """
+  try:
+    with open(path, "rb") as f:
+      raw = f.read(_MANDO_EXT_HDR_SIZE + _MANDO_EXT_MAX_TRACKS * _MANDO_EXT_REC_SIZE)
+  except OSError:
+    return None
+
+  if len(raw) < _MANDO_EXT_HDR_SIZE:
+    return None
+  magic, ver, mono_t, count = struct.unpack_from(_MANDO_EXT_HDR_FMT, raw, 0)
+  if magic != _MANDO_EXT_MAGIC or ver != _MANDO_EXT_VERSION or count > _MANDO_EXT_MAX_TRACKS:
+    return None
+  if len(raw) < _MANDO_EXT_HDR_SIZE + count * _MANDO_EXT_REC_SIZE:
+    return None
+
+  cur = time.monotonic() if now is None else float(now)
+  if (cur - mono_t) > max_age_s or (mono_t - cur) > 1.0:
+    return None
+
+  out: dict[int, tuple[int, int, int, int, float]] = {}
+  off = _MANDO_EXT_HDR_SIZE
+  for _ in range(count):
+    track_id, rcs_dbsm, state, state2, slot, rel_accel = struct.unpack_from(_MANDO_EXT_REC_FMT, raw, off)
+    out[track_id] = (rcs_dbsm, state, state2, slot, rel_accel)
+    off += _MANDO_EXT_REC_SIZE
+  return out
+
+
 def _extract_radar_errors(err_obj: Any) -> list[str]:
   if err_obj is None:
     return []
   return [flag for flag in _RADAR_ERROR_FLAGS if bool(getattr(err_obj, flag, False))]
 
 
-def _extract_radar_shim(sm: Any, v_ego: float) -> tuple[bool, list[str], list[dict[str, Any]]]:
+def _extract_radar_shim(
+  sm: Any,
+  v_ego: float,
+  radar_ext: dict[int, Any] | None = None,
+) -> tuple[bool, list[str], list[dict[str, Any]]]:
   """Extract native millimeter-wave radar health & multi-track point cloud for OpenRadar AR.
 
   Follows openpilot `radarState` / `RadarData.RadarPoint` conventions:
@@ -655,6 +708,9 @@ def _extract_radar_shim(sm: Any, v_ego: float) -> tuple[bool, list[str], list[di
     - `aRel`: relative longitudinal acceleration in m/s^2 (0.0 if unreported)
     - `yvRel`: relative lateral velocity in m/s (0.0 if unreported)
     - `leadIndex`: 0 if fused as `radarState.leadOne`, 1 if `leadTwo`, else -1
+    - `rcs`: Radar Cross-Section in dBsm (`UNKNOWN_1` on Mando front radar, `None` if unavailable)
+    - `state`: Mando track `STATE` (3/4 active, 0 if unavailable)
+    - `state2`: Mando track `STATE_2` (0..3 motion/classification flags, 0 if unavailable)
 
   Always accesses `sm.data.get(...)` (never `'key' in sm`).
   """
@@ -733,7 +789,28 @@ def _extract_radar_shim(sm: Any, v_ego: float) -> tuple[bool, list[str], list[di
     if abs(y_rel) > RADAR_MAX_LAT_M or abs(v_rel) > RADAR_MAX_REL_SPEED_MPS:
       continue
 
+    ext_rcs: int | None = None
+    ext_state = 0
+    ext_state2 = 0
+    ext_a_rel = 0.0
+    if radar_ext is not None:
+      ext = radar_ext.get(track_id)
+      if ext is not None:
+        if isinstance(ext, tuple) and len(ext) >= 5:
+          ext_rcs = int(ext[0])
+          ext_state = int(ext[1])
+          ext_state2 = int(ext[2])
+          ext_a_rel = _finite_float(ext[4], 0.0)
+        else:
+          raw_rcs = getattr(ext, "rcs_dbsm", None)
+          ext_rcs = int(raw_rcs) if raw_rcs is not None else None
+          ext_state = int(getattr(ext, "state", 0))
+          ext_state2 = int(getattr(ext, "state2", 0))
+          ext_a_rel = _finite_float(getattr(ext, "rel_accel", 0.0), 0.0)
+
     a_rel = _finite_float(getattr(pt, "aRel", 0.0), 0.0)
+    if a_rel == 0.0 and ext_a_rel != 0.0:
+      a_rel = ext_a_rel
     yv_rel = _finite_float(getattr(pt, "yvRel", 0.0), 0.0)
     v_lead = v_ego + v_rel
 
@@ -746,6 +823,9 @@ def _extract_radar_shim(sm: Any, v_ego: float) -> tuple[bool, list[str], list[di
       "aRel": round(a_rel, 2),
       "yvRel": round(yv_rel, 2),
       "leadIndex": lead_track_map.get(track_id, -1),
+      "rcs": ext_rcs,
+      "state": ext_state,
+      "state2": ext_state2,
     })
 
   tracks.sort(key=lambda tr: (tr["dRel"], abs(tr["yRel"]), tr["trackId"]))
@@ -794,6 +874,7 @@ def extract_telemetry_base(
   *,
   now_ns: int | None = None,
   hba_status: tuple[bool, bool, str] | None = None,
+  radar_ext: dict[int, Any] | None = None,
   device_type: str = "mici",
 ) -> dict[str, Any]:
   """Extract all camera-independent AR telemetry fields from a SubMaster instance.
@@ -890,7 +971,8 @@ def extract_telemetry_base(
         edges_out.append(_subsample_xyzt(road_edges[idx], z_offset=0.0, step=2))
 
   leads_out = _extract_leads(sm, v_ego)
-  radar_available, radar_errors, radar_tracks = _extract_radar_shim(sm, v_ego)
+  resolved_radar_ext = read_mando_radar_ext() if radar_ext is None else radar_ext
+  radar_available, radar_errors, radar_tracks = _extract_radar_shim(sm, v_ego, radar_ext=resolved_radar_ext)
   accel_mps2 = _extract_accel_mps2(sm)
 
   return {
@@ -992,6 +1074,7 @@ def build_telemetry(
   *,
   now_ns: int | None = None,
   hba_status: tuple[bool, bool, str] | None = None,
+  radar_ext: dict[int, Any] | None = None,
   device_type: str = "mici",
   sensor: str | None = None,
 ) -> dict[str, Any]:
@@ -1013,7 +1096,13 @@ def build_telemetry(
     if d_val and d_val != "unknown":
       resolved_dev = d_val
 
-  base = extract_telemetry_base(sm, now_ns=now_ns, hba_status=hba_status, device_type=resolved_dev)
+  base = extract_telemetry_base(
+    sm,
+    now_ns=now_ns,
+    hba_status=hba_status,
+    radar_ext=radar_ext,
+    device_type=resolved_dev,
+  )
   return finalize_telemetry_for_camera(base, cam, device_type=resolved_dev, sensor=resolved_sensor)
 
 
