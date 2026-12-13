@@ -37,7 +37,7 @@ MIN_HIGH_BEAM_HOLD_S = 1.5       # Ignore <1.5s stock HBA glitches if vision see
 OVERRIDE_DARK_CONFIRM_S = 1.5    # Require 1.5s clean dark vision before turning HIGH from LOW against stock=1
 MIN_LOW_BEAM_BEFORE_OVERRIDE_S = 4.0  # Minimum time in LOW before OVERRIDE_FALSE_DIP can re-enable against stock=1
 AMBIGUOUS_DEFER_HOLD_S = 2.0     # After deferring to stock for an ambiguous light, wait 2.0s before overriding back HIGH
-AMBIGUOUS_ACTIVE_CONFIRM_S = 0.4 # Require 0.4s sustained ambiguous light before dropping already-ON high beams (traffic is 0ms)
+AMBIGUOUS_ACTIVE_CONFIRM_S = 0.30  # Leaky 0.3s confirmation on ambiguous light before dropping already-ON high beams (traffic is 0ms)
 NONCAR_DISTRACTOR_HOLD_S = 2.5   # Hold sign-dip override briefly after the sign passes out of frame so beams don't strobe
 
 # Sharp low-speed turn suppression (intersections / driveways)
@@ -82,6 +82,7 @@ class HbaInputs:
   lead_dist_m: float
   vision: VisionDetection | None
   urban_map_suppress: bool = False  # Optional OSM residential/low-speed-limit suppression
+  blindspot_active: bool = False    # Left/right BSM radar active (blocks overriding stock=LOW into passing car)
 
 
 @dataclass(frozen=True)
@@ -100,7 +101,8 @@ class HbaController:
     self._last_lead_t = -1e9
     self._last_urban_t = -1e9
     self._last_ambiguous_t = -1e9
-    self._ambiguous_since_t: float | None = None
+    self._ambiguous_accum_s = 0.0
+    self._last_update_t: float | None = None
     self._last_noncar_t = -1e9
     self._last_high_on_t = -1e9
     self._last_high_off_t = -1e9
@@ -114,7 +116,8 @@ class HbaController:
     self._last_lead_t = -1e9
     self._last_urban_t = -1e9
     self._last_ambiguous_t = -1e9
-    self._ambiguous_since_t = None
+    self._ambiguous_accum_s = 0.0
+    self._last_update_t = None
     self._last_noncar_t = -1e9
     self._last_high_on_t = -1e9
     self._last_high_off_t = -1e9
@@ -125,9 +128,12 @@ class HbaController:
     if self._high_beam_active:
       self._last_high_off_t = t
     self._high_beam_active = False
+    self._ambiguous_accum_s = 0.0
 
   def update(self, inp: HbaInputs) -> HbaOutput:
     t = inp.mono_time
+    dt = min(max(t - self._last_update_t, 0.0), 0.5) if self._last_update_t is not None else 0.1
+    self._last_update_t = t
     if self.mode == HbaMode.OFF:
       self._high_beam_active = inp.stock_hba_state == 2
       return HbaOutput(CMD_PASSTHROUGH, HbaReason.PASSTHROUGH, 1.0)
@@ -168,15 +174,23 @@ class HbaController:
 
     if vis is not None and vis.ambiguous_corridor_light:
       self._last_ambiguous_t = t
-      if self._ambiguous_since_t is None:
-        self._ambiguous_since_t = t
+      self._ambiguous_accum_s = min(1.0, self._ambiguous_accum_s + dt)
     else:
-      self._ambiguous_since_t = None
-    if vis is not None and vis.noncar_light_count >= 1:
+      self._ambiguous_accum_s = max(0.0, self._ambiguous_accum_s - 0.5 * dt)
+
+    strong_distractor_now = (
+      vis is not None
+      and (
+        (vis.strong_distractor_count >= 1)
+        if vis.strong_distractor_count is not None
+        else (vis.noncar_light_count >= 2)
+      )
+    )
+    if strong_distractor_now:
       self._last_noncar_t = t
 
     # Track how long the road has been continuously dark & 100% clear of all corridor lights
-    # Never initiate an override from LOW if >=2 overhead lights are visible; while already HIGH, only urban_lit (>=3) drops.
+    # Never initiate an override from LOW if >=2 overhead lights are visible or BSM sees a vehicle beside us.
     vision_clean_dark_hold = (
       vis is not None
       and vis.is_dark_road
@@ -184,6 +198,7 @@ class HbaController:
       and not vis.taillight_vehicle
       and not lead_blocking
       and not urban_now
+      and not inp.blindspot_active
     )
     vision_clean_dark = (
       vision_clean_dark_hold
@@ -248,24 +263,21 @@ class HbaController:
 
     # If there is an ambiguous corridor light and stock dimmed, defer to stock for safety:
     # - From LOW: defer immediately and hold for AMBIGUOUS_DEFER_HOLD_S so edge flicker never strobes.
-    # - While already HIGH: require 0.4s sustained ambiguous light so single-frame reflector reflections don't blink
-    #   (confirmed oncoming headlights / taillights / leads always dim in 0 ms above).
-    amb_sustained = (
-      self._ambiguous_since_t is not None
-      and (t - self._ambiguous_since_t) >= AMBIGUOUS_ACTIVE_CONFIRM_S
-    )
+    # - While already HIGH: use leaky 0.3s confirmation so 1-2 frame sign reflections don't blink,
+    #   while flickering distant cars dim promptly instead of resetting on single-frame dropouts!
+    amb_sustained = self._ambiguous_accum_s >= AMBIGUOUS_ACTIVE_CONFIRM_S
     if (not self._high_beam_active and (vis.ambiguous_corridor_light or (t - self._last_ambiguous_t) < AMBIGUOUS_DEFER_HOLD_S)) or (
       self._high_beam_active and amb_sustained
     ):
       self._set_low(t)
       return HbaOutput(CMD_LOW_BEAM, HbaReason.STOCK_DIM_DEFER, 0.8)
 
-    # Vision + leads confirm a pitch-black road with ZERO corridor lights AND a non-car distractor (sign/barrel/porch)
-    # explaining why stock HBA falsely dipped (never override stock=LOW on a featureless dark road where stock may
-    # see a 400 m+ distant vehicle beyond half-res detection range!).
+    # Vision + leads confirm a pitch-black road with ZERO corridor lights, ZERO blindspot car, AND a substantial
+    # non-car distractor (road sign / construction barrel / streetlight — NOT a single tiny guardrail reflector!)
+    # explaining why stock HBA falsely dipped.
     # Enforce MIN_LOW_BEAM_BEFORE_OVERRIDE_S when turning ON from LOW against stock=1 to prevent self-reflection strobing!
     has_false_dip_distractor = (
-      vis.noncar_light_count >= 1
+      strong_distractor_now
       or (self._high_beam_active and (t - self._last_noncar_t) < NONCAR_DISTRACTOR_HOLD_S)
     )
     low_hold_satisfied = (t - self._last_high_off_t) >= MIN_LOW_BEAM_BEFORE_OVERRIDE_S
@@ -274,7 +286,7 @@ class HbaController:
       and (t - self._dark_clear_since_t) >= OVERRIDE_DARK_CONFIRM_S
       and low_hold_satisfied
     )
-    if has_false_dip_distractor and (dark_confirmed or (self._high_beam_active and vision_clean_dark_hold)):
+    if (not inp.blindspot_active) and has_false_dip_distractor and (dark_confirmed or (self._high_beam_active and vision_clean_dark_hold)):
       if not self._high_beam_active:
         self._last_high_on_t = t
       self._high_beam_active = True

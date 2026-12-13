@@ -152,6 +152,7 @@ def main() -> None:
   )
 
   vipc = VisionIpcClient("camerad", VisionStreamType.VISION_STREAM_NARROW_ROAD, True)
+  vipc_wide = VisionIpcClient("camerad", VisionStreamType.VISION_STREAM_WIDE_ROAD, True)
   last_run_t = 0.0
   last_mode_check_t = 0.0
   prev_log_state: tuple[int, int, int] | None = None
@@ -172,10 +173,14 @@ def main() -> None:
         continue
       last_run_t = now
 
-      if not vipc.is_connected():
-        if VisionStreamType.VISION_STREAM_NARROW_ROAD in VisionIpcClient.available_streams("camerad", block=False):
+      if not vipc.is_connected() or not vipc_wide.is_connected():
+        avail = VisionIpcClient.available_streams("camerad", block=False)
+        if not vipc.is_connected() and VisionStreamType.VISION_STREAM_NARROW_ROAD in avail:
           if vipc.connect(False):
             cloudlog.warning("hbad: connected to camerad VISION_STREAM_NARROW_ROAD")
+        if not vipc_wide.is_connected() and VisionStreamType.VISION_STREAM_WIDE_ROAD in avail:
+          if vipc_wide.connect(False):
+            cloudlog.warning("hbad: connected to camerad VISION_STREAM_WIDE_ROAD")
 
       # Drain VisionIpc only on the 10 Hz processing tick so frames are never discarded between ticks
       buf = None
@@ -187,6 +192,14 @@ def main() -> None:
           buf = b
         if buf is None:
           buf = vipc.recv(timeout_ms=15)
+
+      wide_buf = None
+      if vipc_wide.is_connected():
+        while True:
+          wb = vipc_wide.recv(timeout_ms=0)
+          if wb is None:
+            break
+          wide_buf = wb
 
       car_hba = read_hba_car_state(now=now)
       if car_hba is None:
@@ -200,9 +213,12 @@ def main() -> None:
         sensor_name = str(cam_state.sensor) if cam_state is not None else "os04c10"
         dev_cam = DEVICE_CAMERAS.get(("mici", sensor_name), DEVICE_CAMERAS[("mici", "os04c10")])
         nr = dev_cam.narrow_road
+        wr = dev_cam.wide_road
         detector = HbaVisionDetector(
           focal_norm_x=nr.focal_length / float(nr.width),
           focal_norm_y=nr.focal_length / float(nr.height),
+          wide_focal_norm_x=wr.focal_length / float(wr.width),
+          wide_focal_norm_y=wr.focal_length / float(wr.height),
         )
 
       # Only spend CPU on vision when Auto HBA stalk & low beams are actually active!
@@ -226,12 +242,24 @@ def main() -> None:
           high_conversion_gain=hcg,
           high_beam_currently_on=car_hba.headlamp_high,
         )
+        if wide_buf is not None and not vis_result.urban_lit:
+          wy_h, wu_h, wv_h = _extract_half_res_yuv(wide_buf)
+          w_on, w_tail = detector.analyze_wide_yuv(
+            wy_h,
+            wu_h,
+            wv_h,
+            pitch_rad=pitch,
+            yaw_rad=yaw,
+            narrow_barrel_zone=(vis_result.barrel_count >= 2),
+          )
+          vis_result = HbaVisionDetector.fuse_wide(vis_result, w_on, w_tail)
       elif not car_hba.hba_control_mode and detector is not None:
         detector.reset()
 
       cs = sm.data.get("carState")
       v_ego = float(cs.vEgo) if cs is not None else 0.0
       steer_deg = float(cs.steeringAngleDeg) if cs is not None else 0.0
+      bsm_active = bool(getattr(cs, "leftBlindspot", False) or getattr(cs, "rightBlindspot", False)) if cs is not None else False
       lead_present, lead_dist = _extract_lead(sm, v_ego=v_ego)
       urban_map = _extract_urban_map_flag(sm)
 
@@ -248,6 +276,7 @@ def main() -> None:
         lead_dist_m=lead_dist,
         vision=vis_result,
         urban_map_suppress=urban_map,
+        blindspot_active=bsm_active,
       ))
 
       write_hba_cmd(
@@ -263,9 +292,11 @@ def main() -> None:
         prev_log_state = log_key
         vis_str = (
           f"oncoming={vis_result.oncoming_vehicle} tail={vis_result.taillight_vehicle} "
+          f"w_on={vis_result.wide_oncoming} w_tail={vis_result.wide_taillight} "
           f"amb={vis_result.ambiguous_corridor_light} urban={vis_result.urban_lit} "
           f"dark={vis_result.is_dark_road} oh={vis_result.overhead_light_count} "
-          f"noncar={vis_result.noncar_light_count} luma={vis_result.ambient_luma:.1f}"
+          f"noncar={vis_result.noncar_light_count} dist={vis_result.strong_distractor_count} "
+          f"bsm={int(bsm_active)} luma={vis_result.ambient_luma:.1f}"
           if vis_result is not None else "vision=off"
         )
         cloudlog.info(

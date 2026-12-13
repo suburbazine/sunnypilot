@@ -547,6 +547,103 @@ class TestHba(unittest.TestCase):
       out = ctrl.update(HbaInputs(t, 34.0, 0.0, True, True, False, False, 1, False, 999.0, vis_clear))
       self.assertEqual(out.desired_state, CMD_LOW_BEAM)
 
+  def test_detector_catches_deep_red_uphill_and_left_lane_taillights_and_median_oncoming_pairs(self):
+    det = HbaVisionDetector()
+
+    # 1. Uphill distant deep-red LED taillights (Y=54, U=114, V=180, dy=-0.044) like seg4 f=120
+    y, u, v = _blank_night_yuv(bg_y=27)
+    _draw_blob(y, u, v, 0.470, 0.456, 1, 0, 54, 114, 180)
+    _draw_blob(y, u, v, 0.478, 0.456, 1, 0, 56, 112, 178)
+    res_up = det.analyze_yuv(y, u, v, high_conversion_gain=True, exposure_pct=13.2)
+    self.assertTrue(res_up.taillight_vehicle)
+
+    # 2. Adjacent left-lane passing pickup truck taillights (dx=-0.35..-0.24, r>3.0) like seg2 f=1100
+    y2, u2, v2 = _blank_night_yuv(bg_y=27)
+    _draw_blob(y2, u2, v2, 0.15, 0.51, 3, 2, 82, 110, 186)
+    _draw_blob(y2, u2, v2, 0.25, 0.51, 3, 2, 86, 110, 186)
+    res_left = det.analyze_yuv(y2, u2, v2, high_conversion_gain=True, exposure_pct=13.2)
+    self.assertTrue(res_left.taillight_vehicle)
+
+    # 3. Divided-highway oncoming car pair on left (dx=-0.25..-0.23, modest +4 bloom above C4 Y=27 floor)
+    y3, u3, v3 = _blank_night_yuv(bg_y=27)
+    for cx_n in (0.25, 0.27):
+      cx_px, cy_px = int(cx_n * 672), int(0.51 * 380)
+      y3[cy_px - 12:cy_px + 13, cx_px - 12:cx_px + 13] = np.maximum(
+        y3[cy_px - 12:cy_px + 13, cx_px - 12:cx_px + 13], np.uint8(31),
+      )
+      y3[cy_px - 4:cy_px + 5, cx_px - 4:cx_px + 5] = np.maximum(
+        y3[cy_px - 4:cy_px + 5, cx_px - 4:cx_px + 5], np.uint8(45),
+      )
+      _draw_blob(y3, u3, v3, cx_n, 0.51, 2, 1, 240, 128, 128)
+    res_on = det.analyze_yuv(y3, u3, v3, high_conversion_gain=True, exposure_pct=13.2)
+    self.assertTrue(res_on.oncoming_vehicle)
+
+  def test_wide_camera_detects_passing_taillights_but_ignores_wide_barrels_and_hood(self):
+    det = HbaVisionDetector()
+
+    # 1. Passing SUV on far-left flank in wide_road (dx=-0.38, dy=+0.02, warm overexposed red core) like seg4 f=460
+    wy, wu, wv = _blank_night_yuv(bg_y=27)
+    _draw_blob(wy, wu, wv, 0.12, 0.52, 3, 2, 125, 72, 171)
+    w_on, w_tail = det.analyze_wide_yuv(wy, wu, wv, narrow_barrel_zone=False)
+    self.assertFalse(w_on)
+    self.assertTrue(w_tail)
+
+    # 2. Passing semi on right flank in wide_road (dx=+0.31, dy=+0.11, pure red marker) like seg113 f=260
+    wy2, wu2, wv2 = _blank_night_yuv(bg_y=27)
+    _draw_blob(wy2, wu2, wv2, 0.81, 0.61, 4, 2, 80, 101, 204)
+    w_on2, w_tail2 = det.analyze_wide_yuv(wy2, wu2, wv2, narrow_barrel_zone=False)
+    self.assertFalse(w_on2)
+    self.assertTrue(w_tail2)
+
+    # 3. Close striped construction barrels on wide flanks (white bands stacked above/below orange) -> MUST reject!
+    wy3, wu3, wv3 = _blank_night_yuv(bg_y=27)
+    for cx in (0.31, 0.35, 0.68, 0.72):
+      _draw_blob(wy3, wu3, wv3, cx, 0.545, 4, 1, 210, 126, 128)  # top white barrel stripe
+      _draw_blob(wy3, wu3, wv3, cx, 0.558, 4, 2, 95, 88, 168)    # middle orange barrel band
+      _draw_blob(wy3, wu3, wv3, cx, 0.571, 4, 1, 210, 126, 128)  # bottom white barrel stripe
+    w_on3, w_tail3 = det.analyze_wide_yuv(wy3, wu3, wv3, narrow_barrel_zone=True)
+    self.assertFalse(w_on3)
+    self.assertFalse(w_tail3)
+
+    # 4. Red hood reflection at bottom of wide frame (dy=+0.18) -> MUST ignore!
+    wy4, wu4, wv4 = _blank_night_yuv(bg_y=27)
+    _draw_blob(wy4, wu4, wv4, 0.34, 0.68, 4, 3, 120, 110, 192)
+    w_on4, w_tail4 = det.analyze_wide_yuv(wy4, wu4, wv4, narrow_barrel_zone=False)
+    self.assertFalse(w_on4)
+    self.assertFalse(w_tail4)
+
+  def test_controller_blocks_override_on_tiny_reflector_or_bsm_and_uses_leaky_amb_debounce(self):
+    from openpilot.sunnypilot.hba.detector import VisionDetection
+    ctrl = HbaController(mode=HbaMode.SUPPLEMENT)
+
+    # 1. Single tiny shoulder reflector (noncar=1, strong_distractor=0) with stock=1 -> MUST NOT override!
+    vis_tiny = VisionDetection(False, False, False, False, True, 0, 1, 27.0, 0.5, 0.5, strong_distractor_count=0)
+    for k in range(25):
+      out = ctrl.update(HbaInputs(10.0 + k * 0.1, 32.0, 0.0, True, True, False, False, 1, False, 999.0, vis_tiny))
+      self.assertEqual(out.desired_state, CMD_LOW_BEAM)
+      self.assertEqual(out.reason, HbaReason.STOCK_LOW_WAIT)
+
+    # 2. BSM active blocks OVERRIDE_FALSE_DIP against stock=1, but NEVER dims stock=2 (e.g. jersey barrier)!
+    vis_sign = VisionDetection(False, False, False, False, True, 0, 2, 27.0, 0.5, 0.5, strong_distractor_count=2)
+    out_s2 = ctrl.update(HbaInputs(15.0, 32.0, 0.0, True, True, True, False, 2, False, 999.0, vis_sign, blindspot_active=True))
+    self.assertEqual(out_s2.desired_state, CMD_HIGH_BEAM)
+    self.assertEqual(out_s2.reason, HbaReason.STOCK_HIGH_OK)
+    out_s1 = ctrl.update(HbaInputs(15.1, 32.0, 0.0, True, True, True, False, 1, False, 999.0, vis_sign, blindspot_active=True))
+    self.assertEqual(out_s1.desired_state, CMD_LOW_BEAM)
+    self.assertEqual(out_s1.reason, HbaReason.STOCK_LOW_WAIT)
+
+    # 3. Leaky amb debounce: flickering distant car (True, True, False, True, True) dims in <=0.5s instead of resetting!
+    ctrl.reset()
+    ctrl.update(HbaInputs(20.0, 32.0, 0.0, True, True, True, False, 2, False, 999.0, vis_sign))
+    vis_amb = VisionDetection(False, False, True, False, True, 0, 2, 27.0, 0.5, 0.5, strong_distractor_count=2)
+    pattern = (True, True, False, True, True)
+    high_on = True
+    for idx_p, is_amb in enumerate(pattern, start=1):
+      out_p = ctrl.update(HbaInputs(20.0 + idx_p * 0.1, 32.0, 0.0, True, True, high_on, False, 1, False, 999.0, vis_amb if is_amb else vis_sign))
+      high_on = out_p.desired_state == CMD_HIGH_BEAM
+    self.assertEqual(out_p.desired_state, CMD_LOW_BEAM)
+    self.assertEqual(out_p.reason, HbaReason.STOCK_DIM_DEFER)
+
 
 if __name__ == "__main__":
   unittest.main()
