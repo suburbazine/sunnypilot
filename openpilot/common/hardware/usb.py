@@ -7,6 +7,7 @@ CHESTNUT_ROM_USB_IDS = ((0x174C, 0x2464), (0x174C, 0x2463))
 CHESTNUT_USB_PRODUCT = f"custom {CHESTNUT_FW_VERSION}-CLEAN"
 USB_DEVICES_PATH = Path("/sys/bus/usb/devices")
 TYPEC_CC_ORIENTATION_PATH = Path("/sys/class/power_supply/usb/typec_cc_orientation")
+TYPEC_MODE_PATH = Path("/sys/class/power_supply/usb/typec_mode")
 UDC_PATH = Path("/sys/class/udc")
 PRIMARY_USB_CONTROLLER = "a600000.ssusb"
 LINUX_ROOT_HUB_VID = 0x1D6B
@@ -54,6 +55,11 @@ def read_int(path: Path, base: int = 10) -> int:
 
 
 def cable_connected() -> bool:
+  # Qualcomm PMI/PMIC sysfs can leave typec_cc_orientation latched non-zero after unplugging
+  # a USB-C device while typec_mode accurately reports "Nothing attached".
+  mode = read(TYPEC_MODE_PATH)
+  if mode is not None and mode.lower() == "nothing attached":
+    return False
   return read_int(TYPEC_CC_ORIENTATION_PATH) != 0
 
 

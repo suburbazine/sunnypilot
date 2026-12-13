@@ -334,8 +334,8 @@ def main(demo=False):
     loader.start()
     loader.join(BIG_MODEL_TIMEOUT)
     model = big_model
-    if model is None and non_chestnut_usb_device_connected():
-      cloudlog.info("non-chestnut USB device detected during chestnut wait, using small model")
+    if model is None and (not cable_connected() or non_chestnut_usb_device_connected()):
+      cloudlog.info("chestnut not connected (cable detached or non-chestnut USB device), using small model")
       CHESTNUT = False
       params.remove("ChestnutRetry")
       params.remove("ChestnutActive")
@@ -344,7 +344,11 @@ def main(demo=False):
       cloudlog.error("big model load failed, cycling onroad to retry")
       params.put_bool("ChestnutRetry", True)
       params.put_bool("OnroadCycleRequested", True)
+      params.put_bool("ChestnutLoading", False)
+      return
     else:
+      if model is None:
+        CHESTNUT = False
       params.put_bool("ChestnutActive", model is not None)
 
   small_model = ModelState(cam_w, cam_h, False) if model is None or CHESTNUT else None
