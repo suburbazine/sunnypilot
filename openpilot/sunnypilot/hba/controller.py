@@ -35,6 +35,8 @@ TRAFFIC_CLEAR_HOLD_S = 2.5       # Hold low beams after oncoming/taillight clear
 URBAN_CLEAR_HOLD_S = 3.0         # Hold low beams after leaving lit town/gas-station corridor
 MIN_HIGH_BEAM_HOLD_S = 1.5       # Ignore <1.5s stock HBA glitches if vision sees clear dark road
 OVERRIDE_DARK_CONFIRM_S = 0.6    # Require 0.6s clean dark vision before overriding stock HBA=LOW -> HIGH
+AMBIGUOUS_DEFER_HOLD_S = 1.5     # After deferring to stock for an ambiguous light, wait 1.5s before overriding back HIGH
+NONCAR_DISTRACTOR_HOLD_S = 2.0   # Hold sign-dip override briefly after the sign passes out of frame so beams don't strobe
 
 # Sharp low-speed turn suppression (intersections / driveways)
 SHARP_TURN_STEER_DEG = 60.0
@@ -95,6 +97,8 @@ class HbaController:
     self._last_traffic_t = -1e9
     self._last_lead_t = -1e9
     self._last_urban_t = -1e9
+    self._last_ambiguous_t = -1e9
+    self._last_noncar_t = -1e9
     self._last_high_on_t = -1e9
     self._dark_clear_since_t: float | None = None
     self._prev_stock_high = False
@@ -105,6 +109,8 @@ class HbaController:
     self._last_traffic_t = -1e9
     self._last_lead_t = -1e9
     self._last_urban_t = -1e9
+    self._last_ambiguous_t = -1e9
+    self._last_noncar_t = -1e9
     self._last_high_on_t = -1e9
     self._dark_clear_since_t = None
     self._prev_stock_high = False
@@ -148,6 +154,11 @@ class HbaController:
     urban_now = inp.urban_map_suppress or bool(vis is not None and vis.urban_lit)
     if urban_now:
       self._last_urban_t = t
+
+    if vis is not None and vis.ambiguous_corridor_light:
+      self._last_ambiguous_t = t
+    if vis is not None and vis.noncar_light_count >= 1:
+      self._last_noncar_t = t
 
     # Track how long the road has been continuously dark & 100% clear of all corridor lights
     # Never override stock HBA=LOW -> HIGH if >=2 overhead streetlights are present above the road
@@ -218,17 +229,24 @@ class HbaController:
       return HbaOutput(CMD_LOW_BEAM, HbaReason.STOCK_LOW_WAIT, 0.5)
 
     # If there is ANY ambiguous light in the road corridor and stock dimmed, defer to stock for safety!
-    if vis.ambiguous_corridor_light:
+    # Also hold low beams briefly after an ambiguous corridor light clears so flickering edge detections never strobe.
+    if vis.ambiguous_corridor_light or (not self._high_beam_active and (t - self._last_ambiguous_t) < AMBIGUOUS_DEFER_HOLD_S):
       self._high_beam_active = False
       return HbaOutput(CMD_LOW_BEAM, HbaReason.STOCK_DIM_DEFER, 0.8)
 
-    # Vision + leads confirm a pitch-black road with ZERO corridor lights (only signs/porch lights or dark road).
+    # Vision + leads confirm a pitch-black road with ZERO corridor lights AND a non-car distractor (sign/barrel/porch)
+    # explaining why stock HBA falsely dipped (never override stock=LOW on a featureless dark road where stock may
+    # see a 400 m+ distant vehicle beyond half-res detection range!).
     # Keep high beams ON seamlessly across stock HBA false dips, or turn ON after 0.6s continuous dark+clear.
+    has_false_dip_distractor = (
+      vis.noncar_light_count >= 1
+      or (self._high_beam_active and (t - self._last_noncar_t) < NONCAR_DISTRACTOR_HOLD_S)
+    )
     dark_confirmed = (
       self._dark_clear_since_t is not None
       and (t - self._dark_clear_since_t) >= OVERRIDE_DARK_CONFIRM_S
     )
-    if dark_confirmed or (self._high_beam_active and vision_clean_dark):
+    if has_false_dip_distractor and (dark_confirmed or (self._high_beam_active and vision_clean_dark)):
       if not self._high_beam_active:
         self._last_high_on_t = t
       self._high_beam_active = True

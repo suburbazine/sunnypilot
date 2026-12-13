@@ -404,12 +404,45 @@ class HbaVisionDetector:
     if not high_beam_currently_on:
       self._pre_high_beam_bright_locs = [(b[0], b[1]) for b in raw_bright]
 
+    h_roi, w_roi = y_roi.shape
+
+    def _has_adjacent_orange_barrel_stripe(cx_n: float, cy_n: float, bw_n: float, bh_n: float) -> bool:
+      """Check if a low-bloom white blob is vertically stacked with an orange/red construction barrel stripe."""
+      for rb in raw_red:
+        rcx, rcy, rbw, rbh = rb[0], rb[1], rb[2], rb[3]
+        if (
+          abs(cx_n - rcx) <= max(0.015, 0.9 * max(bw_n, rbw))
+          and abs(cy_n - rcy) <= max(0.025, 2.2 * (bh_n + rbh))
+        ):
+          return True
+      # Also inspect raw Y/U/V strips directly above & below the white stripe (catches dimmer orange stripes < Y=68)
+      bx0 = max(0, int(round((cx_n - 0.5 * bw_n) * w)) - x0)
+      bx1 = min(w_roi, int(round((cx_n + 0.5 * bw_n) * w)) - x0 + 1)
+      by0 = max(0, int(round((cy_n - 0.5 * bh_n) * h)) - y0)
+      by1 = min(h_roi, int(round((cy_n + 0.5 * bh_n) * h)) - y0 + 1)
+      if bx1 <= bx0:
+        return False
+      pad_y = max(3, min(12, (by1 - by0) + 2))
+      for sy0, sy1 in ((max(0, by0 - pad_y), by0), (by1, min(h_roi, by1 + pad_y))):
+        if sy1 <= sy0:
+          continue
+        ys = y_roi[sy0:sy1, bx0:bx1]
+        us = u_roi[sy0:sy1, bx0:bx1]
+        vs = v_roi[sy0:sy1, bx0:bx1]
+        om = (ys >= 52) & (us <= 106) & (vs >= 144) & ((vs.astype(np.int16) - us.astype(np.int16)) >= 40)
+        if int(om.sum()) >= max(2, int(0.20 * ys.size)):
+          return True
+      return False
+
     classified: list[LightBlob] = []
     headlight_candidates: list[tuple[LightBlob, float, float]] = []  # (blob, dx, ang_ar)
     taillight_candidates: list[tuple[LightBlob, float]] = []         # (blob, dx)
+    white_stripe_locs: list[tuple[float, float, float, float]] = []  # (cx, cy, bw, bh) low-bloom neutral white stripes
+    barrel_left_count = 0
+    barrel_right_count = 0
     overhead_locs: list[tuple[float, float]] = []
     high_sodium_locs: list[tuple[float, float]] = []
-    green_signal_count = 0
+    green_signal_locs: list[tuple[float, float]] = []
     noncar_count = 0
     large_canopy_area = 0
 
@@ -422,6 +455,16 @@ class HbaVisionDetector:
       ring_excess = ring_y - local_bg_y
       outer_excess = outer_y - local_bg_y
       global_outer_excess = outer_y - ambient_luma
+
+      # Record low-bloom neutral-white blobs (potential construction barrel white stripes) for orange-stripe pairing
+      if (
+        -0.025 <= dy <= 0.16
+        and peak_y >= 205.0
+        and outer_excess < 7.0
+        and 105.0 <= mean_u <= 145.0
+        and 115.0 <= mean_v <= 145.0
+      ):
+        white_stripe_locs.append((cx, cy, bw, bh))
 
       # Corridor half-width expands with proximity below horizon (perspective projection)
       depth_expand = max(0.0, dy) * 1.45
@@ -443,8 +486,14 @@ class HbaVisionDetector:
         ((mean_u < 106.0) and (mean_v > 130.0) and ((mean_v - mean_u) > 26.0))
         or ((mean_u < 112.0) and (ring_u < 114.0) and (ring_y < 88.0) and (dx > 0.005))
       )
-      # Pure green traffic light (elevated above horizon) vs green overhead highway guide sign
-      is_green_signal = (mean_v < 98.0) and (peak_y >= 205.0) and (area <= int(60 * scale)) and (dy < -0.010)
+      # Pure green traffic light (elevated well above horizon or glowing; excludes right-shoulder green exit signs)
+      is_green_signal = (
+        (mean_v < 98.0)
+        and (peak_y >= 205.0)
+        and (area <= int(60 * scale))
+        and (abs(dx) <= 0.25)
+        and (dy < -0.038 or (dy < -0.015 and outer_excess >= 4.0))
+      )
       is_green_chroma = (mean_u < 115.0) and (mean_v < 112.0)
       # Neutral-white / cool-white / warm-white headlight chroma
       is_headlight_chroma = (mean_u >= 102.0) and (mean_u <= 156.0) and (mean_v >= 104.0) and (mean_v <= 152.0)
@@ -452,14 +501,25 @@ class HbaVisionDetector:
       # Large lit structure (gas station canopy / commercial storefront — wide or massive, not a roadside sign)
       is_large_structure = (bw > 0.085) or (bh > 0.095) or (area > int(850 * scale))
 
-      # Tall white highway sign on right shoulder whose top extends slightly above dy=-0.040
-      is_tall_right_white_sign = (
-        (-0.065 <= dy < -0.030)
-        and (dx > 0.03)
-        and (ang_ar >= 1.10)
-        and (ring_y < 90.0)
-        and (115.0 <= mean_u <= 140.0)
-        and (115.0 <= mean_v <= 140.0)
+      # Elevated left- or right-shoulder highway/construction signs whose tops sit above dy=-0.030
+      # (excludes high overhead streetlights at dy < -0.085 so paired construction signs never trip URBAN_LIT)
+      is_elevated_white_sign = (
+        (-0.085 <= dy < -0.030)
+        and (abs(dx) >= 0.03)
+        and (ang_ar >= 1.02 or area >= int(100 * scale))
+        and (ring_y < 105.0)
+        and (outer_excess < 10.0)
+        and (110.0 <= mean_u <= 145.0)
+        and (115.0 <= mean_v <= 145.0)
+      )
+      is_elevated_orange_sign = (
+        (-0.085 <= dy < -0.030)
+        and (abs(dx) >= 0.03)
+        and (area >= int(25 * scale))
+        and (ring_y < 110.0)
+        and (outer_excess < 9.0)
+        and (mean_u < 110.0)
+        and (mean_v >= 128.0)
       )
 
       if is_large_structure and dy < 0.05:
@@ -468,15 +528,17 @@ class HbaVisionDetector:
         kind = "streetlight"
         if dy < -0.02:
           overhead_locs.append((cx, cy))
-      elif is_pure_yellow_sign:
+      elif is_pure_yellow_sign or is_elevated_orange_sign:
         noncar_count += 1
         kind = "sign_yellow"
-      elif is_tall_right_white_sign:
+      elif is_elevated_white_sign:
         noncar_count += 1
         kind = "sign_white"
       elif is_green_signal:
-        green_signal_count += 1
-        overhead_locs.append((cx, cy))
+        if not any(abs(cx - gx) < 0.035 and abs(cy - gy) < 0.035 for gx, gy in green_signal_locs):
+          green_signal_locs.append((cx, cy))
+        if not any(abs(cx - ox) < 0.05 and abs(cy - oy) < 0.04 for ox, oy in overhead_locs):
+          overhead_locs.append((cx, cy))
         noncar_count += 1
         kind = "streetlight"
       elif dy < -0.040:
@@ -504,39 +566,65 @@ class HbaVisionDetector:
         kind = "sign_white"
       elif dx > right_limit:
         # Outside right edge of road corridor: right-shoulder white signs & roadside porch lights
+        if dy >= -0.015 and outer_excess < 7.0 and _has_adjacent_orange_barrel_stripe(cx, cy, bw, bh):
+          barrel_right_count += 1
         noncar_count += 1
         kind = "sign_white" if dy < 0.015 else "porch"
       elif dx < left_limit:
-        # Far off left edge of road (distant house/yard lights)
+        # Far off left edge of road (distant house/yard lights or left-shoulder construction barrels)
+        if dy >= -0.015 and outer_excess < 7.0 and _has_adjacent_orange_barrel_stripe(cx, cy, bw, bh):
+          barrel_left_count += 1
         noncar_count += 1
         kind = "porch"
       elif on_road_plane and in_road_x and is_headlight_chroma:
         # Inside road corridor on/near road plane with headlight chroma!
-        # 0. Own high beams lighting up close painted white fog line / right-shoulder post (<45 m ahead)
+        # 0. Striped orange-and-white construction barrel (low-bloom white stripe stacked with orange stripe)
+        #    Real oncoming headlights cast strong radial bloom (outer_excess >= 10 or global_outer_excess >= 20)
+        #    and never have orange stripes glued directly above/below them!
+        if outer_excess < 7.0 and global_outer_excess < 20.0 and dy >= -0.015 and _has_adjacent_orange_barrel_stripe(cx, cy, bw, bh):
+          if dx < 0.0:
+            barrel_left_count += 1
+          else:
+            barrel_right_count += 1
+          noncar_count += 1
+          kind = "sign_white"
+        # 1. Own high beams lighting up close painted white fog line / right-shoulder post (<45 m ahead)
         #    A real oncoming headlight at <45 m is blazingly saturated with strong outer bloom.
-        if dy > 0.055 and (peak_y < 242.0 or area < int(10 * scale)):
+        elif dy > 0.055 and (peak_y < 242.0 or area < int(10 * scale)):
           noncar_count += 1
           kind = "porch"
         elif dy > 0.032 and dx > 0.032 and (peak_y < 244.0 or outer_excess < 18.0 or area < int(12 * scale)):
           # Close right-shoulder white reflector/post on fog line (real car <45m in right lane blazes >244 + huge bloom)
           noncar_count += 1
           kind = "sign_white"
-        # 1. Small/medium sharp non-blooming white roadside reflector / delineator post / text-split sign fragment
+        # 2. Small/medium sharp non-blooming white roadside reflector / delineator post / text-split sign fragment
         #    Real oncoming headlights cast isotropic 360-deg optical bloom (outer median >= +10..+75 above sky);
         #    passive white reflectors, stacked signs & gantry plaques have dark median outside their sharp edge.
+        #    Exception: tiny distant point in the oncoming vanishing zone (-0.075 <= dx <= 0.015, |dy| <= 0.016)
+        #    is marked 'ambiguous' so we defer to stock HBA if stock dimmed for a 350 m oncoming car without
+        #    causing false dips when stock is HIGH!
         elif (
           area <= int(22 * scale)
           and outer_excess < 7.5
           and global_outer_excess < 9.5
           and (ring_excess < 58.0 or dx > 0.005 or dy < -0.005)
         ):
-          noncar_count += 1
-          kind = "sign_white"
-        # 2. Tall/square sharp-bordered retroreflective road sign (chevrons, speed limits, diamonds, mileposts)
+          if (
+            area <= int(10 * scale)
+            and peak_y >= 220.0
+            and ang_ar < 1.15
+            and (-0.075 <= dx <= 0.015)
+            and (-0.016 <= dy <= 0.016)
+          ):
+            kind = "ambiguous"
+          else:
+            noncar_count += 1
+            kind = "sign_white"
+        # 3. Tall/square sharp-bordered retroreflective road sign (chevrons, speed limits, diamonds, mileposts)
         elif ang_ar >= 0.96 and (ring_y < 92.0 or outer_excess < 10.5) and (dx > 0.0 or dy < -0.004):
           noncar_count += 1
           kind = "sign_yellow" if mean_u < 112.0 else "sign_white"
-        # 3. Medium/large sharp-edged white rectangular signboard (SPEED LIMIT / ONE WAY / regulatory sign)
+        # 4. Medium/large sharp-edged white rectangular signboard (SPEED LIMIT / ONE WAY / regulatory sign)
         #    without isotropic outer optical bloom (never drops real blooming oncoming headlights!)
         elif (
           (outer_excess < 10.5 and global_outer_excess < 12.5)
@@ -553,7 +641,7 @@ class HbaVisionDetector:
         ):
           noncar_count += 1
           kind = "sign_white"
-        # 4. Self-reflection onset: high beams JUST snapped on and a non-blooming right-side reflector appeared
+        # 5. Self-reflection onset: high beams JUST snapped on and a non-blooming right-side reflector appeared
         elif (
           self._high_beam_onset_frames > 0
           and dx > 0.020
@@ -583,8 +671,26 @@ class HbaVisionDetector:
 
     overhead_count = len(overhead_locs)
 
+    # Pre-count white+orange stacked construction barrels across all raw_red blobs (even far shoulder barrels)
+    red_white_stacked: list[bool] = []
+    for cx, cy, bw, bh, *_ in raw_red:
+      dy = cy - horizon_y
+      road_cx = self._road_center_x_at_y(cy, horizon_y, vp_x, road_curvature)
+      dx = cx - road_cx
+      stacked = any(
+        abs(cx - wcx) <= max(0.015, 0.9 * max(bw, wbw))
+        and abs(cy - wcy) <= max(0.025, 2.2 * (bh + wbh))
+        for wcx, wcy, wbw, wbh in white_stripe_locs
+      )
+      red_white_stacked.append(stacked)
+      if stacked and -0.020 <= dy <= 0.16:
+        if dx < 0.0:
+          barrel_left_count += 1
+        else:
+          barrel_right_count += 1
+
     # Process red taillight blobs (strictly inside road corridor + road plane)
-    for cx, cy, bw, bh, area, peak_y, mean_y, mean_u, mean_v, ring_y, ring_u, outer_y, local_bg_y, fill_ratio in raw_red:
+    for idx_r, (cx, cy, bw, bh, area, peak_y, mean_y, mean_u, mean_v, ring_y, ring_u, outer_y, local_bg_y, fill_ratio) in enumerate(raw_red):
       dy = cy - horizon_y
       road_cx = self._road_center_x_at_y(cy, horizon_y, vp_x, road_curvature)
       dx = cx - road_cx
@@ -599,6 +705,71 @@ class HbaVisionDetector:
         if dx > 0.045 and dy < -0.008 and area < int(18 * scale):
           noncar_count += 1
           continue
+
+        outer_excess = outer_y - local_bg_y
+        red_ratio = (mean_v - 128.0) / max(1.0, 128.0 - mean_u)
+
+        # 1. Pure safety-orange / amber chroma (construction signs, orange barrels, amber LED boards, yellow reflectors)
+        #    Real red taillights have U >= 83 and dv/du >= 0.92; fluorescent construction orange has U ~ 45..76, dv/du ~ 0.3..0.85.
+        if mean_u < 78.0 or red_ratio < 0.88:
+          noncar_count += 1
+          classified.append(LightBlob(
+            cx, cy, bw, bh, area, peak_y, mean_y, mean_u, mean_v,
+            ring_y, ring_u, "sign_yellow", outer_y, local_bg_y, fill_ratio,
+          ))
+          continue
+
+        # 2. Elevated orange/reddish construction diamond sign above the horizon (non-glowing, orange-tinted)
+        #    Real distant uphill cars above dy=-0.006 have pure deep red (U >= 102, red_ratio >= 1.65).
+        if dy < -0.006 and outer_excess <= 1.5 and (red_ratio < 1.55 or mean_u < 98.0):
+          noncar_count += 1
+          classified.append(LightBlob(
+            cx, cy, bw, bh, area, peak_y, mean_y, mean_u, mean_v,
+            ring_y, ring_u, "sign_yellow", outer_y, local_bg_y, fill_ratio,
+          ))
+          continue
+
+        # 3. Large/medium horizon-level shoulder construction diamond sign (low bloom, orange-shifted, off-center)
+        if dy <= 0.002 and abs(dx) >= 0.035 and area >= int(8 * scale) and outer_excess <= 1.0 and (red_ratio < 1.48 or mean_u < 94.0):
+          noncar_count += 1
+          classified.append(LightBlob(
+            cx, cy, bw, bh, area, peak_y, mean_y, mean_u, mean_v,
+            ring_y, ring_u, "sign_yellow", outer_y, local_bg_y, fill_ratio,
+          ))
+          continue
+
+        # 4. Striped construction barrel orange band (white-stacked, OR marching along a confirmed shoulder barrel row)
+        same_side_barrels = barrel_left_count if dx < 0.0 else barrel_right_count
+        total_barrels = barrel_left_count + barrel_right_count
+        if red_white_stacked[idx_r] and (
+          red_ratio < 1.55
+          or mean_u < 100.0
+          or (same_side_barrels >= 2 and outer_excess <= 2.5)
+        ):
+          noncar_count += 1
+          classified.append(LightBlob(
+            cx, cy, bw, bh, area, peak_y, mean_y, mean_u, mean_v,
+            ring_y, ring_u, "sign_yellow", outer_y, local_bg_y, fill_ratio,
+          ))
+          continue
+
+        if (
+          (
+            (same_side_barrels >= 2 and abs(dx) >= 0.022)
+            or (total_barrels >= 2 and abs(dx) >= 0.042)
+            or (same_side_barrels >= 1 and abs(dx) >= 0.055 and area <= int(8 * scale) and mean_u <= 102.0)
+          )
+          and -0.012 <= dy <= 0.065
+          and outer_excess <= 2.0
+          and (red_ratio < 1.75 or mean_u < 105.0 or area <= int(10 * scale))
+        ):
+          noncar_count += 1
+          classified.append(LightBlob(
+            cx, cy, bw, bh, area, peak_y, mean_y, mean_u, mean_v,
+            ring_y, ring_u, "sign_yellow", outer_y, local_bg_y, fill_ratio,
+          ))
+          continue
+
         blob = LightBlob(
           cx, cy, bw, bh, area, peak_y, mean_y, mean_u, mean_v,
           ring_y, ring_u, "taillight", outer_y, local_bg_y, fill_ratio,
@@ -659,7 +830,18 @@ class HbaVisionDetector:
       a = taillight_candidates[i][0]
       for j in range(i + 1, len(taillight_candidates)):
         b = taillight_candidates[j][0]
-        if 0.006 <= abs(a.cx - b.cx) <= 0.24 and abs(a.cy - b.cy) <= 0.022:
+        sep_x = abs(a.cx - b.cx)
+        sep_y = abs(a.cy - b.cy)
+        if 0.006 <= sep_x <= 0.24 and sep_y <= 0.022:
+          # Wide pairs (sep_x >= 0.045, implying close range <35 m) sitting near/above the horizon with
+          # zero optical glow and orange-shifted chroma are flanking roadside signs, not a vehicle's taillights.
+          mean_dy = 0.5 * ((a.cy - horizon_y) + (b.cy - horizon_y))
+          if sep_x >= 0.045 and mean_dy < 0.006:
+            r_a = (a.mean_v - 128.0) / max(1.0, 128.0 - a.mean_u)
+            r_b = (b.mean_v - 128.0) / max(1.0, 128.0 - b.mean_u)
+            max_oex = max(a.outer_y - a.local_bg_y, b.outer_y - b.local_bg_y)
+            if max_oex < 1.5 and min(r_a, r_b) < 1.60:
+              continue
           has_taillight_pair = True
           break
       if has_taillight_pair:
@@ -667,29 +849,47 @@ class HbaVisionDetector:
     strong_taillight = any(
       b.area_px >= int(10 * scale)
       and b.mean_v >= 166.0
+      and b.mean_u >= 92.0
+      and ((b.mean_v - 128.0) / max(1.0, 128.0 - b.mean_u)) >= 1.25
       and (b.cy - horizon_y) >= -0.012
       and abs(dx) <= (0.065 + max(0.0, b.cy - horizon_y) * 1.0)
       for b, dx in taillight_candidates
     )
+
+    # Detect 1-2 px ultra-distant pure-red taillight specks right at the vanishing point (e.g. 350 m car ahead)
+    # Mark as ambiguous (never dims when stock=HIGH, but defers to stock if stock=LOW saw the distant car!)
+    vp_y0 = max(0, int((horizon_y - 0.012) * h) - y0)
+    vp_y1 = min(h_roi, int((horizon_y + 0.022) * h) - y0 + 1)
+    vp_x0 = max(0, int((vp_x - 0.035) * w) - x0)
+    vp_x1 = min(w_roi, int((vp_x + 0.035) * w) - x0 + 1)
+    has_distant_vp_red_speck = False
+    if vp_y1 > vp_y0 and vp_x1 > vp_x0:
+      vpy = y_roi[vp_y0:vp_y1, vp_x0:vp_x1]
+      vpu = u_roi[vp_y0:vp_y1, vp_x0:vp_x1].astype(np.int16)
+      vpv = v_roi[vp_y0:vp_y1, vp_x0:vp_x1].astype(np.int16)
+      vp_red = (vpy >= 56) & (vpv >= 150) & (vpu <= 112) & (100 * (vpv - 128) >= 135 * np.maximum(1, 128 - vpu))
+      has_distant_vp_red_speck = bool(vp_red.any())
 
     oncoming_vehicle = has_headlight_pair or persistent_corridor_headlight or bright_single_headlight
     taillight_vehicle = has_taillight_pair or strong_taillight
     ambiguous_corridor = (
       (len(headlight_candidates) > 0)
       or (len(taillight_candidates) > 0)
+      or has_distant_vp_red_speck
       or any(b.kind == "ambiguous" for b in classified)
     )
 
     # Urban / brightly lit corridor: daytime, bright ambient, >=3 overhead lights, >=2 high sodium streetlamps,
-    # >=2 green traffic signals, or large lit gas station/building canopy
+    # >=2 distinct green traffic signals, or large lit gas station/building canopy
     urban_lit = (
       is_bright_ambient
       or overhead_count >= 3
       or len(high_sodium_locs) >= 2
-      or green_signal_count >= 2
+      or len(green_signal_locs) >= 2
       or large_canopy_area >= int(700 * scale)
     )
-    is_dark_road = (not urban_lit) and (ambient_luma < 26.0)
+    # Comma Four os04c10 limited-range ISP dark-sky pedestal sits at Y=27..31 at midnight
+    is_dark_road = (not urban_lit) and (ambient_luma < 36.0)
 
     return VisionDetection(
       oncoming_vehicle=oncoming_vehicle,

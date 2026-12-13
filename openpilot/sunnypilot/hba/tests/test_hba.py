@@ -349,6 +349,149 @@ class TestHba(unittest.TestCase):
       self.assertFalse(res.ambiguous_corridor_light)
       self.assertTrue(res.is_dark_road)
 
+  def test_detector_rejects_orange_construction_signs_on_c4_night_floor(self):
+    det = HbaVisionDetector()
+    # Comma Four os04c10 midnight sky pedestal sits at Y=27 (must still register is_dark_road=True!)
+    y, u, v = _blank_night_yuv(bg_y=27)
+    # Pair of flanking fluorescent orange construction diamonds above horizon (seg113 f=762 / seg117 f=88)
+    _draw_blob(y, u, v, 0.45, 0.485, 3, 3, 100, 88, 182)
+    _draw_blob(y, u, v, 0.56, 0.485, 3, 3, 95, 92, 172)
+    # Bright orange diamond construction sign on curve (U=65, V=162)
+    _draw_blob(y, u, v, 0.54, 0.480, 4, 4, 155, 65, 162)
+    # Elevated left-shoulder orange diamond & left-shoulder tall white WORK ZONE sign (must NOT count as streetlights)
+    _draw_blob(y, u, v, 0.40, 0.435, 5, 5, 232, 95, 138)
+    _draw_blob(y, u, v, 0.36, 0.432, 6, 9, 235, 126, 128)
+
+    for _ in range(3):
+      res = det.analyze_yuv(y, u, v, high_conversion_gain=True, exposure_pct=13.23, high_beam_currently_on=True)
+      self.assertFalse(res.oncoming_vehicle)
+      self.assertFalse(res.taillight_vehicle)
+      self.assertFalse(res.ambiguous_corridor_light)
+      self.assertFalse(res.urban_lit)
+      self.assertEqual(res.overhead_light_count, 0)
+      self.assertTrue(res.is_dark_road)
+
+  def test_detector_rejects_striped_construction_barrels_but_catches_real_traffic_inside_zone(self):
+    det = HbaVisionDetector()
+    y, u, v = _blank_night_yuv(bg_y=27)
+    # Rows of orange-and-white striped construction drums on left & right shoulders (seg113 f=1138 / seg117 f=1146)
+    barrels = [
+      (0.36, 0.525, 3, 2),
+      (0.40, 0.518, 2, 2),
+      (0.43, 0.512, 2, 1),
+      (0.57, 0.515, 2, 2),
+      (0.61, 0.522, 3, 2),
+      (0.65, 0.530, 3, 2),
+    ]
+    for cx, cy, rx, ry in barrels:
+      # Top orange stripe + middle white stripe + bottom orange stripe (zero optical bloom)
+      _draw_blob(y, u, v, cx, cy - 0.008, rx, ry, 115, 84, 174)
+      _draw_blob(y, u, v, cx, cy, rx, ry, 234, 124, 131)
+      _draw_blob(y, u, v, cx, cy + 0.008, rx, ry, 110, 86, 172)
+    # Distant shoulder orange barrel whose white stripe hasn't hit bright_thresh yet
+    _draw_blob(y, u, v, 0.455, 0.506, 2, 1, 105, 92, 170)
+
+    for _ in range(3):
+      res = det.analyze_yuv(y, u, v, high_conversion_gain=True, exposure_pct=13.23, high_beam_currently_on=True)
+      self.assertFalse(res.oncoming_vehicle)
+      self.assertFalse(res.taillight_vehicle)
+      self.assertFalse(res.ambiguous_corridor_light)
+      self.assertTrue(res.is_dark_road)
+
+    # Real distant car with pure red taillights in the center lane INSIDE the same barrel zone -> MUST detect!
+    y_car, u_car, v_car = y.copy(), u.copy(), v.copy()
+    _draw_blob(y_car, u_car, v_car, 0.494, 0.505, 2, 1, 120, 104, 176)
+    _draw_blob(y_car, u_car, v_car, 0.508, 0.505, 2, 1, 120, 104, 176)
+    res_tail = det.analyze_yuv(y_car, u_car, v_car, high_conversion_gain=True, exposure_pct=13.23, high_beam_currently_on=True)
+    self.assertTrue(res_tail.taillight_vehicle)
+
+    # Real blooming oncoming car headlights INSIDE the same barrel zone -> MUST detect!
+    y_on, u_on, v_on = y.copy(), u.copy(), v.copy()
+    _draw_headlight(y_on, u_on, v_on, 0.45, 0.515, 3, 2, peak_y=250, ring_y=120, outer_y=55)
+    _draw_headlight(y_on, u_on, v_on, 0.48, 0.515, 3, 2, peak_y=250, ring_y=120, outer_y=55)
+    res_on = det.analyze_yuv(y_on, u_on, v_on, high_conversion_gain=True, exposure_pct=13.23, high_beam_currently_on=True)
+    self.assertTrue(res_on.oncoming_vehicle)
+
+  def test_hbad_extract_lead_rejects_highway_barrel_ghost_leads(self):
+    from types import SimpleNamespace
+    from openpilot.sunnypilot.hba.hbad import _extract_lead
+
+    class FakeSubMaster:
+      def __init__(self, data):
+        self.data = data
+
+    # Unconfirmed 3.7m prob=0.48 barrel ghost at 77 mph (34.4 m/s) -> must NOT block high beams
+    sm_ghost = FakeSubMaster({
+      "radarState": SimpleNamespace(
+        leadOne=SimpleNamespace(present=False, dRel=0.0),
+        leadTwo=SimpleNamespace(present=False, dRel=0.0),
+      ),
+      "modelV2": SimpleNamespace(
+        leadsV3=[SimpleNamespace(prob=0.48, x=[3.7]), SimpleNamespace(prob=0.58, x=[2.1])],
+      ),
+    })
+    found, dist = _extract_lead(sm_ghost, v_ego=34.4)
+    self.assertFalse(found)
+    self.assertEqual(dist, 999.0)
+
+    # Real distant lead at 115m prob=0.65 -> MUST block high beams
+    sm_real = FakeSubMaster({
+      "radarState": SimpleNamespace(
+        leadOne=SimpleNamespace(present=False, dRel=0.0),
+        leadTwo=SimpleNamespace(present=False, dRel=0.0),
+      ),
+      "modelV2": SimpleNamespace(
+        leadsV3=[SimpleNamespace(prob=0.65, x=[115.0])],
+      ),
+    })
+    found, dist = _extract_lead(sm_real, v_ego=34.4)
+    self.assertTrue(found)
+    self.assertAlmostEqual(dist, 115.0)
+
+  def test_safety_defers_to_stock_on_distant_vp_cars_and_featureless_dark_road(self):
+    det = HbaVisionDetector()
+    ctrl = HbaController(mode=HbaMode.SUPPLEMENT)
+
+    # 1. Featureless dark road (no signs/noncar distractors) with stock=1 -> NEVER override stock to HIGH
+    y0, u0, v0 = _blank_night_yuv(bg_y=27)
+    res0 = det.analyze_yuv(y0, u0, v0, high_conversion_gain=True, exposure_pct=13.23)
+    self.assertTrue(res0.is_dark_road)
+    self.assertEqual(res0.noncar_light_count, 0)
+    for k in range(10):
+      out = ctrl.update(HbaInputs(10.0 + k * 0.2, 34.0, 0.0, True, True, False, False, 1, False, 999.0, res0))
+      self.assertEqual(out.desired_state, CMD_LOW_BEAM)
+      self.assertEqual(out.reason, HbaReason.STOCK_LOW_WAIT)
+
+    # 2. 1-pixel distant 350m red taillight speck at vanishing point + right shoulder sign -> defer to stock=1!
+    y1, u1, v1 = _blank_night_yuv(bg_y=27)
+    _draw_blob(y1, u1, v1, 0.60, 0.49, 4, 4, 240, 72, 150)  # right-shoulder yellow sign (noncar >= 1)
+    y1[192, 338] = 95
+    u1[192, 338] = 104
+    v1[192, 338] = 176
+    res1 = det.analyze_yuv(y1, u1, v1, high_conversion_gain=True, exposure_pct=13.23)
+    self.assertTrue(res1.ambiguous_corridor_light)
+    self.assertFalse(res1.taillight_vehicle)
+    out1 = ctrl.update(HbaInputs(20.0, 34.0, 0.0, True, True, False, False, 1, False, 999.0, res1))
+    self.assertEqual(out1.desired_state, CMD_LOW_BEAM)
+    self.assertEqual(out1.reason, HbaReason.STOCK_DIM_DEFER)
+
+    # 3. Tiny distant oncoming headlight in vanishing zone (seg115 f=802) -> ambiguous -> defer to stock=1!
+    y2, u2, v2 = _blank_night_yuv(bg_y=27)
+    _draw_blob(y2, u2, v2, 0.475, 0.492, 1, 1, 234, 129, 129)
+    res2 = det.analyze_yuv(y2, u2, v2, high_conversion_gain=True, exposure_pct=13.23)
+    self.assertTrue(res2.ambiguous_corridor_light)
+    self.assertFalse(res2.oncoming_vehicle)
+    out2 = ctrl.update(HbaInputs(25.0, 34.0, 0.0, True, True, False, False, 1, False, 999.0, res2))
+    self.assertEqual(out2.desired_state, CMD_LOW_BEAM)
+    self.assertEqual(out2.reason, HbaReason.STOCK_DIM_DEFER)
+
+    # 4. Right-shoulder green highway exit sign fragments (seg117 f=328) -> must NOT trip urban_lit
+    y3, u3, v3 = _blank_night_yuv(bg_y=27)
+    _draw_blob(y3, u3, v3, 0.652, 0.474, 2, 1, 225, 115, 89)
+    _draw_blob(y3, u3, v3, 0.656, 0.480, 2, 1, 225, 128, 92)
+    res3 = det.analyze_yuv(y3, u3, v3, high_conversion_gain=True, exposure_pct=13.23)
+    self.assertFalse(res3.urban_lit)
+
 
 if __name__ == "__main__":
   unittest.main()

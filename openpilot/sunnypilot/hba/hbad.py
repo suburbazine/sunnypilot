@@ -60,8 +60,8 @@ def _read_mode(mode_file: str = "/data/hba_mode") -> HbaMode:
   return HbaMode.SUPPLEMENT
 
 
-def _extract_lead(sm) -> tuple[bool, float]:
-  """Check both radarState and modelV2.leadsV3 for closest lead vehicle."""
+def _extract_lead(sm, v_ego: float = 0.0) -> tuple[bool, float]:
+  """Check radarState and primary modelV2.leadsV3 for closest real lead vehicle."""
   best_dist = 1e9
   found = False
 
@@ -74,9 +74,12 @@ def _extract_lead(sm) -> tuple[bool, float]:
 
   model_v2 = sm.data.get("modelV2")
   if model_v2 is not None and len(model_v2.leadsV3) > 0:
-    for lead in model_v2.leadsV3:
-      if lead.prob >= 0.45 and len(lead.x) > 0:
+    for lead in model_v2.leadsV3[:2]:
+      if lead.prob >= 0.55 and len(lead.x) > 0:
         d = float(lead.x[0])
+        # Reject brief unconfirmed vision-only <6 m ghosts (e.g. close construction barrels at highway speed)
+        if v_ego >= 15.0 and d < 6.0 and lead.prob < 0.85:
+          continue
         if 0.0 < d < best_dist:
           best_dist = d
           found = True
@@ -161,12 +164,17 @@ def main() -> None:
         controller.mode = _read_mode()
         last_mode_check_t = now
 
+      if now - last_run_t < MIN_PERIOD_S:
+        time.sleep(0.01)
+        continue
+      last_run_t = now
+
       if not vipc.is_connected():
         if VisionStreamType.VISION_STREAM_NARROW_ROAD in VisionIpcClient.available_streams("camerad", block=False):
           if vipc.connect(False):
             cloudlog.warning("hbad: connected to camerad VISION_STREAM_NARROW_ROAD")
 
-      # Always drain latest VisionIpc frame to stay current, only process at TARGET_HZ
+      # Drain VisionIpc only on the 10 Hz processing tick so frames are never discarded between ticks
       buf = None
       if vipc.is_connected():
         while True:
@@ -174,11 +182,8 @@ def main() -> None:
           if b is None:
             break
           buf = b
-
-      if now - last_run_t < MIN_PERIOD_S:
-        time.sleep(0.01)
-        continue
-      last_run_t = now
+        if buf is None:
+          buf = vipc.recv(timeout_ms=15)
 
       car_hba = read_hba_car_state(now=now)
       if car_hba is None:
@@ -224,7 +229,7 @@ def main() -> None:
       cs = sm.data.get("carState")
       v_ego = float(cs.vEgo) if cs is not None else 0.0
       steer_deg = float(cs.steeringAngleDeg) if cs is not None else 0.0
-      lead_present, lead_dist = _extract_lead(sm)
+      lead_present, lead_dist = _extract_lead(sm, v_ego=v_ego)
       urban_map = _extract_urban_map_flag(sm)
 
       out = controller.update(HbaInputs(
