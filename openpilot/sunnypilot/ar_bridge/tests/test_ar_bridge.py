@@ -365,7 +365,8 @@ class TestCalibrationAndTelemetry(unittest.TestCase):
       "calibTransform", "rpyCalib", "wideFromDeviceEuler", "camHeightM", "vEgoMps",
       "steerDeg", "leftBlinker", "rightBlinker", "engaged", "latActive", "latMode",
       "hbaActive", "hbaHigh", "hbaReason", "started", "gpsValid", "gpsLat", "gpsLon",
-      "gpsBearingDeg", "gpsAltM", "path", "lanes", "edges", "leads", "accelMps2",
+      "gpsBearingDeg", "gpsAltM", "path", "lanes", "edges", "leads",
+      "radarAvailable", "radarErrors", "radarTracks", "accelMps2",
     }
     self.assertEqual(set(telem.keys()), expected_keys)
     self.assertEqual(telem["type"], "telemetry")
@@ -417,7 +418,101 @@ class TestCalibrationAndTelemetry(unittest.TestCase):
     # Leads from radarState
     self.assertEqual(len(telem["leads"]), 1)
     self.assertEqual(telem["leads"][0], {"dRel": 42.5, "yRel": -0.3, "vRel": -1.2, "prob": 0.98, "radar": True})
+    self.assertTrue(telem["radarAvailable"])
+    self.assertEqual(telem["radarErrors"], [])
+    self.assertEqual(telem["radarTracks"], [])
     self.assertEqual(telem["accelMps2"], [])
+
+  def test_native_radar_tracks_shim_sorting_lead_matching_and_gating(self) -> None:
+    self.assertIn("radarTracks", TELEMETRY_SERVICES)
+
+    sm = _make_full_mock_sm()
+    sm.data["carParams"] = SimpleNamespace(carFingerprint="KIA_STINGER", radarUnavailable=False)
+    sm.data["radarState"] = SimpleNamespace(
+      radarErrors=SimpleNamespace(canError=False, radarFault=False, wrongConfig=False, radarUnavailableTemporary=False),
+      leadOne=SimpleNamespace(present=True, dRel=42.5, yRel=-0.3, vRel=-1.2, modelProb=0.98, radar=True, radarTrackId=101),
+      leadTwo=SimpleNamespace(present=True, dRel=78.0, yRel=0.2, vRel=-0.5, modelProb=0.82, radar=True, radarTrackId=202),
+    )
+    sm.data["radarTracks"] = SimpleNamespace(
+      errors=SimpleNamespace(canError=False, radarFault=False, wrongConfig=False, radarUnavailableTemporary=False),
+      points=[
+        # Out of order + adjacent lane + leadOne + leadTwo + invalid/out-of-bounds noise
+        SimpleNamespace(trackId=202, dRel=78.04, yRel=0.22, vRel=-0.51, aRel=-0.12, yvRel=0.05),
+        SimpleNamespace(trackId=303, dRel=18.25, yRel=3.45, vRel=2.60, aRel=0.30, yvRel=-0.42),
+        SimpleNamespace(trackId=101, dRel=42.51, yRel=-0.31, vRel=-1.20),  # aRel/yvRel absent -> 0.0
+        SimpleNamespace(trackId=900, dRel=0.10, yRel=0.0, vRel=0.0),      # too close (< 0.5 m) -> filtered
+        SimpleNamespace(trackId=901, dRel=250.0, yRel=0.0, vRel=0.0),     # too far (> 200 m) -> filtered
+        SimpleNamespace(trackId=902, dRel=30.0, yRel=45.0, vRel=0.0),     # |yRel| > 40 m -> filtered
+        SimpleNamespace(trackId=903, dRel=math.nan, yRel=0.0, vRel=0.0),  # NaN -> filtered
+        SimpleNamespace(trackId=904, dRel=35.0, yRel=0.0, vRel=120.0),    # |vRel| > 100 m/s -> filtered
+      ],
+    )
+    sm.seen["radarTracks"] = True
+    sm.valid = {"radarTracks": True}
+
+    telem = build_telemetry(sm, cam="wide", hba_status=(False, False, "NONE"))
+    self.assertTrue(telem["radarAvailable"])
+    self.assertEqual(telem["radarErrors"], [])
+    tracks = telem["radarTracks"]
+    self.assertEqual([t["trackId"] for t in tracks], [303, 101, 202])
+    self.assertEqual(tracks[0], {
+      "trackId": 303,
+      "dRel": 18.25,
+      "yRel": 3.45,
+      "vRel": 2.6,
+      "vLead": 25.0,
+      "aRel": 0.3,
+      "yvRel": -0.42,
+      "leadIndex": -1,
+    })
+    self.assertEqual(tracks[1], {
+      "trackId": 101,
+      "dRel": 42.51,
+      "yRel": -0.31,
+      "vRel": -1.2,
+      "vLead": 21.2,
+      "aRel": 0.0,
+      "yvRel": 0.0,
+      "leadIndex": 0,
+    })
+    self.assertEqual(tracks[2]["leadIndex"], 1)
+
+    # Cap at 32 nearest tracks
+    sm.data["radarTracks"] = SimpleNamespace(
+      errors=SimpleNamespace(canError=False, radarFault=False, wrongConfig=False, radarUnavailableTemporary=False),
+      points=[SimpleNamespace(trackId=i, dRel=float(5 + i), yRel=0.0, vRel=0.0) for i in range(40)],
+    )
+    telem_capped = build_telemetry(sm, cam="wide", hba_status=(False, False, "NONE"))
+    self.assertEqual(len(telem_capped["radarTracks"]), 32)
+    self.assertEqual(telem_capped["radarTracks"][0]["trackId"], 0)
+    self.assertEqual(telem_capped["radarTracks"][-1]["trackId"], 31)
+
+    # Radar CAN error gates radarAvailable=False, surfaces radarErrors, and drops stale tracks
+    sm.data["radarTracks"].errors = SimpleNamespace(
+      canError=True, radarFault=False, wrongConfig=False, radarUnavailableTemporary=False,
+    )
+    telem_err = build_telemetry(sm, cam="wide", hba_status=(False, False, "NONE"))
+    self.assertFalse(telem_err["radarAvailable"])
+    self.assertEqual(telem_err["radarErrors"], ["canError"])
+    self.assertEqual(telem_err["radarTracks"], [])
+
+    # carParams.radarUnavailable=True suppresses tracks & marks unavailable
+    sm.data["radarTracks"].errors = SimpleNamespace(
+      canError=False, radarFault=False, wrongConfig=False, radarUnavailableTemporary=False,
+    )
+    sm.data["carParams"] = SimpleNamespace(carFingerprint="KIA_STINGER", radarUnavailable=True)
+    telem_unavail = build_telemetry(sm, cam="wide", hba_status=(False, False, "NONE"))
+    self.assertFalse(telem_unavail["radarAvailable"])
+    self.assertEqual(telem_unavail["radarErrors"], [])
+    self.assertEqual(telem_unavail["radarTracks"], [])
+
+    # Health payload reflects native radar availability & track count
+    sm.data["carParams"] = SimpleNamespace(carFingerprint="KIA_STINGER", radarUnavailable=False)
+    base = extract_telemetry_base(sm, hba_status=(False, False, "NONE"))
+    server = ArBridgeServer(host="127.0.0.1", ws_port=0, discovery_port=0, enable_discovery=False)
+    server.on_telemetry_base(base)
+    health = server.health_payload()
+    self.assertEqual(health["radar"], {"available": True, "trackCount": 32, "errors": []})
 
   def test_accelerometer_imu_export_and_gating(self) -> None:
     self.assertIn("accelerometer", TELEMETRY_SERVICES)

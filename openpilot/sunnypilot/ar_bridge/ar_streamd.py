@@ -32,6 +32,7 @@ TELEMETRY_SERVICES: tuple[str, ...] = (
   "modelV2",
   "extrinsicsCalibration",
   "radarState",
+  "radarTracks",
   "carState",
   "controlsState",
   "selfdriveState",

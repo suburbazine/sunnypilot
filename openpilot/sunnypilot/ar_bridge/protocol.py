@@ -42,6 +42,18 @@ DEFAULT_GOP_MAX_FRAMES = 35
 DEFAULT_CAMERA = "wide"
 CAMERA_NAMES: tuple[str, ...] = ("wide", "narrow", "qcam")
 
+MAX_RADAR_TRACKS = 32
+RADAR_MIN_DIST_M = 0.5
+RADAR_MAX_DIST_M = 200.0
+RADAR_MAX_LAT_M = 40.0
+RADAR_MAX_REL_SPEED_MPS = 100.0
+_RADAR_ERROR_FLAGS: tuple[str, ...] = (
+  "canError",
+  "radarFault",
+  "wrongConfig",
+  "radarUnavailableTemporary",
+)
+
 # Device frame (x=forward, y=right, z=down) -> View frame (x=right, y=down, z=forward)
 _VIEW_FROM_DEVICE: tuple[tuple[float, float, float], ...] = (
   (0.0, 1.0, 0.0),
@@ -626,6 +638,123 @@ def _extract_leads(sm: Any, v_ego: float) -> list[dict[str, Any]]:
   return leads
 
 
+def _extract_radar_errors(err_obj: Any) -> list[str]:
+  if err_obj is None:
+    return []
+  return [flag for flag in _RADAR_ERROR_FLAGS if bool(getattr(err_obj, flag, False))]
+
+
+def _extract_radar_shim(sm: Any, v_ego: float) -> tuple[bool, list[str], list[dict[str, Any]]]:
+  """Extract native millimeter-wave radar health & multi-track point cloud for OpenRadar AR.
+
+  Follows openpilot `radarState` / `RadarData.RadarPoint` conventions:
+    - `dRel`: meters forward from front bumper
+    - `yRel`: meters lateral in car frame (+LEFT; negate to `yRight = -yRel` in device frame)
+    - `vRel`: relative longitudinal speed in m/s (`vLead - vEgo`)
+    - `vLead`: absolute longitudinal speed in m/s (`vEgo + vRel`)
+    - `aRel`: relative longitudinal acceleration in m/s^2 (0.0 if unreported)
+    - `yvRel`: relative lateral velocity in m/s (0.0 if unreported)
+    - `leadIndex`: 0 if fused as `radarState.leadOne`, 1 if `leadTwo`, else -1
+
+  Always accesses `sm.data.get(...)` (never `'key' in sm`).
+  """
+  seen_map = getattr(sm, "seen", None)
+  valid_map = getattr(sm, "valid", None)
+
+  def _is_seen(svc: str) -> bool:
+    return bool(seen_map.get(svc, True)) if isinstance(seen_map, dict) else True
+
+  def _is_valid(svc: str) -> bool:
+    return bool(valid_map.get(svc, True)) if isinstance(valid_map, dict) else True
+
+  radar_tracks_msg = sm.data.get("radarTracks")
+  radar_state = sm.data.get("radarState")
+  car_params = sm.data.get("carParams")
+
+  rt_active = radar_tracks_msg is not None and _is_seen("radarTracks") and _is_valid("radarTracks")
+  rs_active = radar_state is not None and _is_seen("radarState")
+
+  # Collect active radar error flags from radarTracks and radarState (deduplicated, stable order)
+  error_set: set[str] = set()
+  if radar_tracks_msg is not None and _is_seen("radarTracks"):
+    error_set.update(_extract_radar_errors(getattr(radar_tracks_msg, "errors", None)))
+  if rs_active:
+    error_set.update(_extract_radar_errors(getattr(radar_state, "radarErrors", None)))
+  radar_errors = [flag for flag in _RADAR_ERROR_FLAGS if flag in error_set]
+
+  # Map fused leadOne/leadTwo radarTrackIds -> leadIndex (0 or 1)
+  lead_track_map: dict[int, int] = {}
+  has_radar_lead = False
+  if rs_active:
+    for idx, attr in enumerate(("leadOne", "leadTwo")):
+      lead = getattr(radar_state, attr, None)
+      if lead is not None and bool(getattr(lead, "present", False)) and bool(getattr(lead, "radar", False)):
+        has_radar_lead = True
+        tid = getattr(lead, "radarTrackId", -1)
+        try:
+          tid_int = int(tid)
+        except (TypeError, ValueError):
+          tid_int = -1
+        if tid_int >= 0 and tid_int not in lead_track_map:
+          lead_track_map[tid_int] = idx
+
+  cp_unavail: bool | None = None
+  if car_params is not None and _is_seen("carParams"):
+    raw_unavail = getattr(car_params, "radarUnavailable", None)
+    if raw_unavail is not None:
+      cp_unavail = bool(raw_unavail)
+
+  if radar_errors or cp_unavail is True:
+    return False, radar_errors, []
+
+  radar_available = bool(rt_active or (cp_unavail is False) or has_radar_lead)
+  if not rt_active:
+    return radar_available, radar_errors, []
+
+  points = getattr(radar_tracks_msg, "points", None)
+  if not points:
+    return radar_available, radar_errors, []
+
+  tracks: list[dict[str, Any]] = []
+  for pt in points:
+    try:
+      track_id = int(getattr(pt, "trackId", -1))
+      d_rel = float(getattr(pt, "dRel", math.nan))
+      y_rel = float(getattr(pt, "yRel", math.nan))
+      v_rel = float(getattr(pt, "vRel", math.nan))
+    except (TypeError, ValueError):
+      continue
+    if track_id < 0:
+      continue
+    if not (math.isfinite(d_rel) and math.isfinite(y_rel) and math.isfinite(v_rel)):
+      continue
+    if not (RADAR_MIN_DIST_M <= d_rel <= RADAR_MAX_DIST_M):
+      continue
+    if abs(y_rel) > RADAR_MAX_LAT_M or abs(v_rel) > RADAR_MAX_REL_SPEED_MPS:
+      continue
+
+    a_rel = _finite_float(getattr(pt, "aRel", 0.0), 0.0)
+    yv_rel = _finite_float(getattr(pt, "yvRel", 0.0), 0.0)
+    v_lead = v_ego + v_rel
+
+    tracks.append({
+      "trackId": track_id,
+      "dRel": round(d_rel, 2),
+      "yRel": round(y_rel, 2),
+      "vRel": round(v_rel, 2),
+      "vLead": round(v_lead, 2),
+      "aRel": round(a_rel, 2),
+      "yvRel": round(yv_rel, 2),
+      "leadIndex": lead_track_map.get(track_id, -1),
+    })
+
+  tracks.sort(key=lambda tr: (tr["dRel"], abs(tr["yRel"]), tr["trackId"]))
+  if len(tracks) > MAX_RADAR_TRACKS:
+    tracks = tracks[:MAX_RADAR_TRACKS]
+
+  return radar_available, radar_errors, tracks
+
+
 def _extract_accel_mps2(sm: Any) -> list[float]:
   """Extract raw 3-axis Comma Four windshield IMU acceleration [ax, ay, az] in m/s^2."""
   accel_evt = sm.data.get("accelerometer")
@@ -761,6 +890,7 @@ def extract_telemetry_base(
         edges_out.append(_subsample_xyzt(road_edges[idx], z_offset=0.0, step=2))
 
   leads_out = _extract_leads(sm, v_ego)
+  radar_available, radar_errors, radar_tracks = _extract_radar_shim(sm, v_ego)
   accel_mps2 = _extract_accel_mps2(sm)
 
   return {
@@ -790,6 +920,9 @@ def extract_telemetry_base(
     "lanes": lanes_out,
     "edges": edges_out,
     "leads": leads_out,
+    "radarAvailable": radar_available,
+    "radarErrors": radar_errors,
+    "radarTracks": radar_tracks,
     "accelMps2": accel_mps2,
   }
 
@@ -846,6 +979,9 @@ def finalize_telemetry_for_camera(
     "lanes": base["lanes"],
     "edges": base["edges"],
     "leads": base["leads"],
+    "radarAvailable": bool(base.get("radarAvailable", False)),
+    "radarErrors": list(base.get("radarErrors", ())),
+    "radarTracks": list(base.get("radarTracks", ())),
     "accelMps2": base.get("accelMps2", []),
   }
 

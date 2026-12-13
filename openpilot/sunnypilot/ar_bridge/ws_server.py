@@ -414,12 +414,23 @@ class ArBridgeServer:
         "signSpeedLimitMph": last.sign_speed_limit_mph,
         "signWorkZone": last.sign_work_zone,
       }
+    base = self._last_telemetry_base
+    radar_health = {
+      "available": bool(base.get("radarAvailable", False)),
+      "trackCount": len(base.get("radarTracks", ())),
+      "errors": list(base.get("radarErrors", ())),
+    } if base is not None else {
+      "available": False,
+      "trackCount": 0,
+      "errors": [],
+    }
     return {
       "ok": True,
       "proto": PROTO_VERSION,
       "started": bool(self.started),
       "clients": len(self._clients),
       "cameras": {cam: self.gop_caches[cam].stats() for cam in CAMERA_NAMES},
+      "radar": radar_health,
       "tboxAssist": tbox_health,
     }
 
