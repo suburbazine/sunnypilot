@@ -74,7 +74,10 @@ def _extract_lead(sm, v_ego: float = 0.0) -> tuple[bool, float]:
 
   model_v2 = sm.data.get("modelV2")
   if model_v2 is not None and len(model_v2.leadsV3) > 0:
-    for lead in model_v2.leadsV3[:2]:
+    # capnp _DynamicListReader supports integer indexing, not slicing ([:2])
+    n_leads = min(len(model_v2.leadsV3), 2)
+    for idx_l in range(n_leads):
+      lead = model_v2.leadsV3[idx_l]
       if lead.prob >= 0.55 and len(lead.x) > 0:
         d = float(lead.x[0])
         # Reject brief unconfirmed vision-only <6 m ghosts (e.g. close construction barrels at highway speed)

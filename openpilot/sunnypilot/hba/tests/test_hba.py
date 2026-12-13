@@ -420,6 +420,19 @@ class TestHba(unittest.TestCase):
       def __init__(self, data):
         self.data = data
 
+    class CapnpLikeList:
+      """Mimics pycapnp _DynamicListReader: supports len() and integer __getitem__, rejects slices."""
+      def __init__(self, items):
+        self._items = items
+
+      def __len__(self):
+        return len(self._items)
+
+      def __getitem__(self, idx):
+        if not isinstance(idx, int):
+          raise TypeError("an integer is required")
+        return self._items[idx]
+
     # Unconfirmed 3.7m prob=0.48 barrel ghost at 77 mph (34.4 m/s) -> must NOT block high beams
     sm_ghost = FakeSubMaster({
       "radarState": SimpleNamespace(
@@ -427,7 +440,7 @@ class TestHba(unittest.TestCase):
         leadTwo=SimpleNamespace(present=False, dRel=0.0),
       ),
       "modelV2": SimpleNamespace(
-        leadsV3=[SimpleNamespace(prob=0.48, x=[3.7]), SimpleNamespace(prob=0.58, x=[2.1])],
+        leadsV3=CapnpLikeList([SimpleNamespace(prob=0.48, x=[3.7]), SimpleNamespace(prob=0.58, x=[2.1])]),
       ),
     })
     found, dist = _extract_lead(sm_ghost, v_ego=34.4)
