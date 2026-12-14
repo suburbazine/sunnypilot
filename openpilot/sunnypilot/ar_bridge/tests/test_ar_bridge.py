@@ -43,6 +43,7 @@ from openpilot.sunnypilot.ar_bridge.protocol import (
   compute_calib_transform,
   extract_telemetry_base,
   pack_video_frame,
+  read_hyundai_adas_ext,
   read_mando_radar_ext,
   unpack_video_frame,
 )
@@ -137,6 +138,9 @@ def _make_full_mock_sm(
     steeringAngleDeg=-2.1,
     leftBlinker=False,
     rightBlinker=True,
+    gearShifter="drive",
+    leftBlindspot=False,
+    rightBlindspot=False,
   )
   lcs_kwargs: dict[str, Any] = {
     "which": lambda: lat_mode,
@@ -360,15 +364,17 @@ class TestCalibrationAndTelemetry(unittest.TestCase):
 
   def test_telemetry_extraction_strict_submaster(self) -> None:
     sm = _make_full_mock_sm(cam_height=1.28, lat_mode="torqueState", lat_active=True)
-    telem = build_telemetry(sm, cam="wide", hba_status=(True, True, "OVERRIDE_FALSE_DIP"))
+    telem = build_telemetry(sm, cam="wide", hba_status=(True, True, "OVERRIDE_FALSE_DIP"), adas_ext=None)
 
     expected_keys = {
       "type", "tsNs", "frameId", "cam", "camWidth", "camHeight", "focalPx", "isFisheye",
       "calibTransform", "rpyCalib", "wideFromDeviceEuler", "camHeightM", "vEgoMps",
-      "steerDeg", "leftBlinker", "rightBlinker", "engaged", "latActive", "latMode",
+      "steerDeg", "leftBlinker", "rightBlinker", "gear", "leftBlindspot", "rightBlindspot",
+      "engaged", "latActive", "latMode",
       "hbaActive", "hbaHigh", "hbaReason", "started", "gpsValid", "gpsLat", "gpsLon",
       "gpsBearingDeg", "gpsAltM", "path", "lanes", "edges", "leads",
       "radarAvailable", "radarErrors", "radarTracks", "accelMps2",
+      "bsm", "parking", "mfc",
     }
     self.assertEqual(set(telem.keys()), expected_keys)
     self.assertEqual(telem["type"], "telemetry")
@@ -385,6 +391,12 @@ class TestCalibrationAndTelemetry(unittest.TestCase):
     self.assertAlmostEqual(telem["steerDeg"], -2.1, places=2)
     self.assertFalse(telem["leftBlinker"])
     self.assertTrue(telem["rightBlinker"])
+    self.assertEqual(telem["gear"], "drive")
+    self.assertFalse(telem["leftBlindspot"])
+    self.assertFalse(telem["rightBlindspot"])
+    self.assertIsNone(telem["bsm"])
+    self.assertIsNone(telem["parking"])
+    self.assertIsNone(telem["mfc"])
     self.assertTrue(telem["engaged"])
     self.assertTrue(telem["latActive"])
     self.assertEqual(telem["latMode"], "torqueState")
@@ -557,11 +569,164 @@ class TestCalibrationAndTelemetry(unittest.TestCase):
 
     # Health payload reflects native radar availability & track count
     sm.data["carParams"] = SimpleNamespace(carFingerprint="KIA_STINGER", radarUnavailable=False)
-    base = extract_telemetry_base(sm, hba_status=(False, False, "NONE"), radar_ext={})
+    base = extract_telemetry_base(sm, hba_status=(False, False, "NONE"), radar_ext={}, adas_ext=None)
     server = ArBridgeServer(host="127.0.0.1", ws_port=0, discovery_port=0, enable_discovery=False)
     server.on_telemetry_base(base)
     health = server.health_payload()
     self.assertEqual(health["radar"], {"available": True, "trackCount": 32, "errors": []})
+    self.assertEqual(health["adas"], {"bsm": False, "parking": False, "mfc": False})
+
+  def test_hyundai_adas_ext_bsm_parking_mfc_and_fallbacks(self) -> None:
+    sm = _make_full_mock_sm()
+    sm.data["carState"] = SimpleNamespace(
+      vEgo=1.2,
+      steeringAngleDeg=-15.0,
+      leftBlinker=False,
+      rightBlinker=False,
+      gearShifter="reverse",
+      leftBlindspot=False,
+      rightBlindspot=True,
+    )
+
+    # 1. Absent/stale IPC -> synthesizes BSM fallback from carState.leftBlindspot/rightBlindspot; parking/mfc None
+    telem_fb = build_telemetry(sm, cam="wide", hba_status=(False, False, "NONE"), radar_ext={}, adas_ext=None)
+    self.assertEqual(telem_fb["gear"], "reverse")
+    self.assertFalse(telem_fb["leftBlindspot"])
+    self.assertTrue(telem_fb["rightBlindspot"])
+    self.assertEqual(telem_fb["bsm"], {
+      "available": True,
+      "stat": 2,
+      "indLeft": 0,
+      "indRight": 1,
+      "rctaStat": 0,
+      "rctaLeft": 0,
+      "rctaRight": 0,
+      "rcwStat": 0,
+      "rcwWarning": 0,
+      "soundWarnStat": 0,
+      "cornerWarnMask": 0,
+      "cluSoundWarn": False,
+    })
+    self.assertIsNone(telem_fb["parking"])
+    self.assertIsNone(telem_fb["mfc"])
+
+    # 2. Full HAEX v1 binary wire interop (opendbc writer -> ar_bridge stdlib reader)
+    with tempfile.TemporaryDirectory() as tmp:
+      ext_path = os.path.join(tmp, "hyundai_adas_ext")
+      full_mask = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5)
+      try:
+        from opendbc.car.hyundai.adas_ext_ipc import HyundaiAdasExt, write_hyundai_adas_ext
+        write_hyundai_adas_ext(
+          HyundaiAdasExt(
+            avail_mask=full_mask,
+            bsm_stat=2, bsm_ind_left=0, bsm_ind_right=2,
+            bsm_rcta_stat=1, bsm_rcta_left=1, bsm_rcta_right=2,
+            bsm_rcw_stat=1, bsm_rcw_warning=1,
+            bsm_sound_warn_stat=1, bsm_corner_warn_mask=0b1100, bsm_clu_sound_warn=1,
+            pas_option=2, pas_system_on=1, pas_distance_mode=0,
+            pas_fl=1, pas_fc=0, pas_fr=2, pas_rl=2, pas_rc=3, pas_rr=1,
+            pas_front_sound=1, pas_rear_sound=3, pas_check_sound=0,
+            avm_view=4, avm_ready=2,
+            mfc_fcw_sys_state=2, mfc_fcw_warning=1, mfc_fcw_bas_req=1, mfc_fusion_state=1,
+            mfc_ldws_left_warning=0, mfc_ldws_right_warning=2, mfc_sys_warning=4,
+            mfc_hba_sys_state=1, mfc_hba_lamp=0,
+            mfc_daw_status=2, mfc_tsr_status=1, mfc_tsr_speed_kph=80,
+            fca_status=1, fca_warn=1, fca_cmd_act=0, fca_stop_req=0,
+            fca_ttc_ms=950, fca_rel_vel_mps=-6.4,
+          ),
+          path=ext_path,
+          mono_time=500.0,
+        )
+      except ModuleNotFoundError:
+        fmt = "<4sBdB" + ("B" * 11) + ("B" * 14) + ("B" * 12) + "BBBBHf"
+        payload = struct.pack(
+          fmt,
+          b"HAEX", 1, 500.0, full_mask,
+          2, 0, 2, 1, 1, 2, 1, 1, 1, 0b1100, 1,
+          2, 1, 0, 1, 0, 2, 2, 3, 1, 1, 3, 0, 4, 2,
+          2, 1, 1, 1, 0, 2, 4, 1, 0, 2, 1, 80,
+          1, 1, 0, 0, 950, -6.4,
+        )
+        with open(ext_path, "wb") as f:
+          f.write(payload)
+
+      parsed = read_hyundai_adas_ext(now=500.1, path=ext_path)
+      self.assertIsNotNone(parsed)
+      self.assertIsNone(read_hyundai_adas_ext(now=500.9, path=ext_path, max_age_s=0.6))
+
+      telem = build_telemetry(sm, cam="wide", hba_status=(False, False, "NONE"), radar_ext={}, adas_ext=parsed)
+      self.assertEqual(telem["bsm"], {
+        "available": True,
+        "stat": 2,
+        "indLeft": 0,
+        "indRight": 2,
+        "rctaStat": 1,
+        "rctaLeft": 1,
+        "rctaRight": 2,
+        "rcwStat": 1,
+        "rcwWarning": 1,
+        "soundWarnStat": 1,
+        "cornerWarnMask": 0b1100,
+        "cluSoundWarn": True,
+      })
+      self.assertEqual(telem["parking"], {
+        "available": True,
+        "option": 2,
+        "systemOn": 1,
+        "distanceMode": 0,
+        "fl": 1, "fc": 0, "fr": 2,
+        "rl": 2, "rc": 3, "rr": 1,
+        "frontSound": 1, "rearSound": 3, "checkSound": 0,
+        "avmActive": True,
+        "avmView": 4,
+      })
+      self.assertEqual(telem["mfc"], {
+        "available": True,
+        "fcwSysState": 2,
+        "fcwWarning": 1,
+        "fcwBasReq": True,
+        "fusionState": 1,
+        "ldwsLeftWarning": 0,
+        "ldwsRightWarning": 2,
+        "sysWarning": 4,
+        "hbaSysState": 1,
+        "hbaLamp": False,
+        "fcaStatus": 1,
+        "fcaWarn": 1,
+        "fcaCmdAct": False,
+        "fcaStopReq": False,
+        "fcaTtcMs": 950,
+        "fcaRelVelMps": -6.4,
+        "dawStatus": 2,
+        "tsrStatus": 1,
+        "tsrSpeedKph": 80,
+        "objects": [],
+      })
+
+      # Idle AVM_View=1 -> avmActive=False, and absent FCA11 -> fcaTtcMs=2550 default
+      cruise_mask = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3)
+      fmt = "<4sBdB" + ("B" * 11) + ("B" * 14) + ("B" * 12) + "BBBBHf"
+      with open(ext_path, "wb") as f:
+        f.write(struct.pack(
+          fmt,
+          b"HAEX", 1, 501.0, cruise_mask,
+          2, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0,
+          2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2,
+          0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
+          0, 0, 0, 0, 0, 0.0,
+        ))
+      parsed_cruise = read_hyundai_adas_ext(now=501.1, path=ext_path)
+      assert parsed_cruise is not None
+      self.assertFalse(parsed_cruise["parking"]["avmActive"])
+      self.assertEqual(parsed_cruise["parking"]["avmView"], 1)
+      self.assertEqual(parsed_cruise["mfc"]["fcaTtcMs"], 2550)
+      self.assertEqual(parsed_cruise["mfc"]["fcaStatus"], 0)
+
+      # /health["adas"] reflects live BSM, parking, and MFC presence
+      base = extract_telemetry_base(sm, hba_status=(False, False, "NONE"), radar_ext={}, adas_ext=parsed)
+      server = ArBridgeServer(host="127.0.0.1", ws_port=0, discovery_port=0, enable_discovery=False)
+      server.on_telemetry_base(base)
+      self.assertEqual(server.health_payload()["adas"], {"bsm": True, "parking": True, "mfc": True})
 
   def test_accelerometer_imu_export_and_gating(self) -> None:
     self.assertIn("accelerometer", TELEMETRY_SERVICES)
@@ -1026,6 +1191,18 @@ class TestDaemonPumpAndProcessConfig(unittest.TestCase):
       drain_sock_fn=_mock_drain,
       hba_reader=lambda _now: (True, False, "LOW_SPEED"),
       radar_ext_reader=lambda _now: {101: (12, 3, 3, 0, -0.84)},
+      adas_ext_reader=lambda _now: {
+        "availMask": 0b1011,
+        "bsm": {"available": True, "stat": 2, "indLeft": 1, "indRight": 0, "rctaStat": 1, "rctaLeft": 0, "rctaRight": 0,
+                "rcwStat": 0, "rcwWarning": 0, "soundWarnStat": 1, "cornerWarnMask": 0, "cluSoundWarn": False},
+        "parking": {"available": True, "option": 2, "systemOn": 0, "distanceMode": 0,
+                    "fl": 0, "fc": 0, "fr": 0, "rl": 0, "rc": 0, "rr": 0,
+                    "frontSound": 0, "rearSound": 0, "checkSound": 0, "avmActive": False, "avmView": 1},
+        "mfc": {"available": True, "fcwSysState": 0, "fcwWarning": 0, "fcwBasReq": False, "fusionState": 0,
+                "ldwsLeftWarning": 0, "ldwsRightWarning": 0, "sysWarning": 0, "hbaSysState": 1, "hbaLamp": False,
+                "fcaStatus": 0, "fcaWarn": 0, "fcaCmdAct": False, "fcaStopReq": False, "fcaTtcMs": 2550,
+                "fcaRelVelMps": 0.0, "dawStatus": 0, "tsrStatus": 0, "tsrSpeedKph": 0, "objects": []},
+      },
     )
 
     # Onroad tick: ingests video into GopCache and extracts modelV2-synced telemetry
@@ -1038,6 +1215,9 @@ class TestDaemonPumpAndProcessConfig(unittest.TestCase):
     self.assertIsNotNone(server._last_telemetry_base)
     assert server._last_telemetry_base is not None
     self.assertEqual(server._last_telemetry_base["hbaReason"], "LOW_SPEED")
+    self.assertEqual(server._last_telemetry_base["gear"], "drive")
+    self.assertEqual(server._last_telemetry_base["bsm"]["indLeft"], 1)
+    self.assertEqual(server.health_payload()["adas"], {"bsm": True, "parking": True, "mfc": True})
 
     # Onroad -> offroad transition clears stale GOP caches
     sm.data["deviceState"] = SimpleNamespace(started=False, deviceType="mici")

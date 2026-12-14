@@ -424,6 +424,15 @@ class ArBridgeServer:
       "trackCount": 0,
       "errors": [],
     }
+    adas_health = {
+      "bsm": bool((base.get("bsm") or {}).get("available", False)),
+      "parking": bool((base.get("parking") or {}).get("available", False)),
+      "mfc": bool((base.get("mfc") or {}).get("available", False)),
+    } if base is not None else {
+      "bsm": False,
+      "parking": False,
+      "mfc": False,
+    }
     return {
       "ok": True,
       "proto": PROTO_VERSION,
@@ -431,6 +440,7 @@ class ArBridgeServer:
       "clients": len(self._clients),
       "cameras": {cam: self.gop_caches[cam].stats() for cam in CAMERA_NAMES},
       "radar": radar_health,
+      "adas": adas_health,
       "tboxAssist": tbox_health,
     }
 

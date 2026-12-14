@@ -65,6 +65,23 @@ _MANDO_EXT_REC_SIZE = struct.calcsize(_MANDO_EXT_REC_FMT)
 _MANDO_EXT_MAX_TRACKS = 32
 _MANDO_EXT_STALE_TIMEOUT_S = 0.6
 
+# Extended Hyundai/Kia ADAS /dev/shm IPC (matches opendbc.car.hyundai.adas_ext_ipc HAEX v1)
+HYUNDAI_ADAS_EXT_PATH = "/dev/shm/hyundai_adas_ext"
+_ADAS_EXT_MAGIC = b"HAEX"
+_ADAS_EXT_VERSION = 1
+_ADAS_AVAIL_BSM = 1 << 0
+_ADAS_AVAIL_PARKING = 1 << 1
+_ADAS_AVAIL_AVM = 1 << 2
+_ADAS_AVAIL_MFC = 1 << 3
+_ADAS_AVAIL_LKAS12 = 1 << 4
+_ADAS_AVAIL_FCA = 1 << 5
+_ADAS_EXT_FMT = "<4sBdB" + ("B" * 11) + ("B" * 14) + ("B" * 12) + "BBBBHf"
+_ADAS_EXT_SIZE = struct.calcsize(_ADAS_EXT_FMT)
+assert _ADAS_EXT_SIZE == 61
+_ADAS_EXT_STALE_TIMEOUT_S = 0.6
+_ADAS_DEFAULT_FCA_TTC_MS = 2550
+_UNSET: Any = object()
+
 # Device frame (x=forward, y=right, z=down) -> View frame (x=right, y=down, z=forward)
 _VIEW_FROM_DEVICE: tuple[tuple[float, float, float], ...] = (
   (0.0, 1.0, 0.0),
@@ -687,6 +704,139 @@ def read_mando_radar_ext(
   return out
 
 
+def read_hyundai_adas_ext(
+  now: float | None = None,
+  *,
+  path: str = HYUNDAI_ADAS_EXT_PATH,
+  max_age_s: float = _ADAS_EXT_STALE_TIMEOUT_S,
+) -> dict[str, Any] | None:
+  """Read extended Hyundai/Kia ADAS telemetry (`LCA11`/`PAS11`/`AVM`/`LKAS11`/`LKAS12`/`FCA11`).
+
+  Pure stdlib (matches `opendbc.car.hyundai.adas_ext_ipc` HAEX v1). Returns a dict with
+  `availMask`, `bsm`, `parking`, and `mfc` (each `dict | None`), or `None` when absent/stale/corrupt.
+  """
+  try:
+    with open(path, "rb") as f:
+      raw = f.read(_ADAS_EXT_SIZE + 1)
+  except OSError:
+    return None
+
+  if len(raw) != _ADAS_EXT_SIZE:
+    return None
+
+  fields = struct.unpack_from(_ADAS_EXT_FMT, raw, 0)
+  magic, ver, mono_t, avail_mask = fields[0], fields[1], fields[2], fields[3]
+  if magic != _ADAS_EXT_MAGIC or ver != _ADAS_EXT_VERSION or not math.isfinite(mono_t):
+    return None
+
+  cur = time.monotonic() if now is None else float(now)
+  if (cur - mono_t) > max_age_s or (mono_t - cur) > 1.0:
+    return None
+
+  bsm: dict[str, Any] | None = None
+  if avail_mask & _ADAS_AVAIL_BSM:
+    bsm = {
+      "available": True,
+      "stat": int(fields[4]),
+      "indLeft": int(fields[5]),
+      "indRight": int(fields[6]),
+      "rctaStat": int(fields[7]),
+      "rctaLeft": int(fields[8]),
+      "rctaRight": int(fields[9]),
+      "rcwStat": int(fields[10]),
+      "rcwWarning": int(fields[11]),
+      "soundWarnStat": int(fields[12]),
+      "cornerWarnMask": int(fields[13]),
+      "cluSoundWarn": bool(fields[14]),
+    }
+
+  parking: dict[str, Any] | None = None
+  if avail_mask & (_ADAS_AVAIL_PARKING | _ADAS_AVAIL_AVM):
+    has_avm = bool(avail_mask & _ADAS_AVAIL_AVM)
+    avm_view = int(fields[27]) if has_avm else 0
+    avm_ready = int(fields[28]) if has_avm else 0
+    parking = {
+      "available": True,
+      "option": int(fields[15]),
+      "systemOn": int(fields[16]),
+      "distanceMode": int(fields[17]),
+      "fl": int(fields[18]),
+      "fc": int(fields[19]),
+      "fr": int(fields[20]),
+      "rl": int(fields[21]),
+      "rc": int(fields[22]),
+      "rr": int(fields[23]),
+      "frontSound": int(fields[24]),
+      "rearSound": int(fields[25]),
+      "checkSound": int(fields[26]),
+      "avmActive": bool(has_avm and avm_ready == 2 and avm_view > 1),
+      "avmView": avm_view,
+    }
+
+  mfc: dict[str, Any] | None = None
+  if avail_mask & (_ADAS_AVAIL_MFC | _ADAS_AVAIL_LKAS12 | _ADAS_AVAIL_FCA):
+    has_lkas12 = bool(avail_mask & _ADAS_AVAIL_LKAS12)
+    has_fca = bool(avail_mask & _ADAS_AVAIL_FCA)
+    mfc = {
+      "available": True,
+      "fcwSysState": int(fields[29]),
+      "fcwWarning": int(fields[30]),
+      "fcwBasReq": bool(fields[31]),
+      "fusionState": int(fields[32]),
+      "ldwsLeftWarning": int(fields[33]),
+      "ldwsRightWarning": int(fields[34]),
+      "sysWarning": int(fields[35]),
+      "hbaSysState": int(fields[36]),
+      "hbaLamp": bool(fields[37]),
+      "fcaStatus": int(fields[41]) if has_fca else 0,
+      "fcaWarn": int(fields[42]) if has_fca else 0,
+      "fcaCmdAct": bool(fields[43]) if has_fca else False,
+      "fcaStopReq": bool(fields[44]) if has_fca else False,
+      "fcaTtcMs": int(fields[45]) if has_fca else _ADAS_DEFAULT_FCA_TTC_MS,
+      "fcaRelVelMps": round(_finite_float(fields[46], 0.0), 2) if has_fca else 0.0,
+      "dawStatus": int(fields[38]) if has_lkas12 else 0,
+      "tsrStatus": int(fields[39]) if has_lkas12 else 0,
+      "tsrSpeedKph": int(fields[40]) if has_lkas12 else 0,
+      "objects": [],
+    }
+
+  return {
+    "availMask": int(avail_mask),
+    "bsm": bsm,
+    "parking": parking,
+    "mfc": mfc,
+  }
+
+
+def _extract_adas_blocks(
+  adas_ext: dict[str, Any] | None,
+  left_blindspot: bool,
+  right_blindspot: bool,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
+  """Resolve optional `bsm`, `parking`, and `mfc` dicts with carState BSM fallback."""
+  bsm = adas_ext.get("bsm") if isinstance(adas_ext, dict) else None
+  parking = adas_ext.get("parking") if isinstance(adas_ext, dict) else None
+  mfc = adas_ext.get("mfc") if isinstance(adas_ext, dict) else None
+
+  if bsm is None and (left_blindspot or right_blindspot):
+    bsm = {
+      "available": True,
+      "stat": 2,
+      "indLeft": 1 if left_blindspot else 0,
+      "indRight": 1 if right_blindspot else 0,
+      "rctaStat": 0,
+      "rctaLeft": 0,
+      "rctaRight": 0,
+      "rcwStat": 0,
+      "rcwWarning": 0,
+      "soundWarnStat": 0,
+      "cornerWarnMask": 0,
+      "cluSoundWarn": False,
+    }
+
+  return bsm, parking, mfc
+
+
 def _extract_radar_errors(err_obj: Any) -> list[str]:
   if err_obj is None:
     return []
@@ -875,6 +1025,7 @@ def extract_telemetry_base(
   now_ns: int | None = None,
   hba_status: tuple[bool, bool, str] | None = None,
   radar_ext: dict[int, Any] | None = None,
+  adas_ext: Any = _UNSET,
   device_type: str = "mici",
 ) -> dict[str, Any]:
   """Extract all camera-independent AR telemetry fields from a SubMaster instance.
@@ -917,6 +1068,10 @@ def extract_telemetry_base(
   steer_deg = _finite_float(getattr(car_state, "steeringAngleDeg", 0.0), 0.0) if car_state is not None else 0.0
   left_blinker = bool(getattr(car_state, "leftBlinker", False)) if car_state is not None else False
   right_blinker = bool(getattr(car_state, "rightBlinker", False)) if car_state is not None else False
+  raw_gear = getattr(car_state, "gearShifter", None) if car_state is not None else None
+  gear = str(raw_gear).lower() if raw_gear is not None else ""
+  left_blindspot = bool(getattr(car_state, "leftBlindspot", False)) if car_state is not None else False
+  right_blindspot = bool(getattr(car_state, "rightBlindspot", False)) if car_state is not None else False
 
   # Engagement & lateral control state (includes sunnypilot MADS)
   sd_enabled = bool(getattr(selfdrive_state, "enabled", False)) if selfdrive_state is not None else False
@@ -974,6 +1129,8 @@ def extract_telemetry_base(
   resolved_radar_ext = read_mando_radar_ext() if radar_ext is None else radar_ext
   radar_available, radar_errors, radar_tracks = _extract_radar_shim(sm, v_ego, radar_ext=resolved_radar_ext)
   accel_mps2 = _extract_accel_mps2(sm)
+  resolved_adas_ext = read_hyundai_adas_ext() if adas_ext is _UNSET else adas_ext
+  bsm_out, parking_out, mfc_out = _extract_adas_blocks(resolved_adas_ext, left_blindspot, right_blindspot)
 
   return {
     "type": "telemetry",
@@ -986,6 +1143,9 @@ def extract_telemetry_base(
     "steerDeg": round(steer_deg, 2),
     "leftBlinker": left_blinker,
     "rightBlinker": right_blinker,
+    "gear": gear,
+    "leftBlindspot": left_blindspot,
+    "rightBlindspot": right_blindspot,
     "engaged": engaged,
     "latActive": lat_active,
     "latMode": lat_mode,
@@ -1006,6 +1166,9 @@ def extract_telemetry_base(
     "radarErrors": radar_errors,
     "radarTracks": radar_tracks,
     "accelMps2": accel_mps2,
+    "bsm": bsm_out,
+    "parking": parking_out,
+    "mfc": mfc_out,
   }
 
 
@@ -1045,6 +1208,9 @@ def finalize_telemetry_for_camera(
     "steerDeg": base["steerDeg"],
     "leftBlinker": base["leftBlinker"],
     "rightBlinker": base["rightBlinker"],
+    "gear": base.get("gear", ""),
+    "leftBlindspot": bool(base.get("leftBlindspot", False)),
+    "rightBlindspot": bool(base.get("rightBlindspot", False)),
     "engaged": base["engaged"],
     "latActive": base["latActive"],
     "latMode": base["latMode"],
@@ -1065,6 +1231,9 @@ def finalize_telemetry_for_camera(
     "radarErrors": list(base.get("radarErrors", ())),
     "radarTracks": list(base.get("radarTracks", ())),
     "accelMps2": base.get("accelMps2", []),
+    "bsm": base.get("bsm"),
+    "parking": base.get("parking"),
+    "mfc": base.get("mfc"),
   }
 
 
@@ -1075,6 +1244,7 @@ def build_telemetry(
   now_ns: int | None = None,
   hba_status: tuple[bool, bool, str] | None = None,
   radar_ext: dict[int, Any] | None = None,
+  adas_ext: Any = _UNSET,
   device_type: str = "mici",
   sensor: str | None = None,
 ) -> dict[str, Any]:
@@ -1101,6 +1271,7 @@ def build_telemetry(
     now_ns=now_ns,
     hba_status=hba_status,
     radar_ext=radar_ext,
+    adas_ext=adas_ext,
     device_type=resolved_dev,
   )
   return finalize_telemetry_for_camera(base, cam, device_type=resolved_dev, sensor=resolved_sensor)

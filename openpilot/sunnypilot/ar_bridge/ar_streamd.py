@@ -24,6 +24,7 @@ from openpilot.sunnypilot.ar_bridge.protocol import (
   build_video_packet_from_encode_data,
   extract_telemetry_base,
   read_hba_status,
+  read_hyundai_adas_ext,
   read_mando_radar_ext,
 )
 from openpilot.sunnypilot.ar_bridge.ws_server import ArBridgeServer
@@ -85,6 +86,7 @@ class ArStreamDaemon:
     drain_sock_fn: Callable[[Any], list[Any]],
     hba_reader: Callable[[float | None], tuple[bool, bool, str]] = read_hba_status,
     radar_ext_reader: Callable[[float | None], dict[int, Any] | None] = read_mando_radar_ext,
+    adas_ext_reader: Callable[[float | None], dict[str, Any] | None] = read_hyundai_adas_ext,
     heartbeat_interval_s: float = HEARTBEAT_INTERVAL_S,
   ) -> None:
     self.sm = sm
@@ -93,6 +95,7 @@ class ArStreamDaemon:
     self._drain_sock = drain_sock_fn
     self._hba_reader = hba_reader
     self._radar_ext_reader = radar_ext_reader
+    self._adas_ext_reader = adas_ext_reader
     self.heartbeat_interval_s = heartbeat_interval_s
 
     self._prev_started = False
@@ -160,11 +163,13 @@ class ArStreamDaemon:
     if (has_clients and model_updated) or heartbeat_due or started_changed:
       hba_status = self._hba_reader(t)
       radar_ext = self._radar_ext_reader(t)
+      adas_ext = self._adas_ext_reader(t)
       base = extract_telemetry_base(
         self.sm,
         now_ns=t_ns,
         hba_status=hba_status,
         radar_ext=radar_ext if radar_ext is not None else {},
+        adas_ext=adas_ext,
         device_type=self.server.device_type,
       )
       self.server.on_telemetry_base(base, sensor=self.server.sensor)
