@@ -22,7 +22,7 @@ from opendbc.car.car_helpers import get_car, interfaces
 from opendbc.car.interfaces import CarInterfaceBase, RadarInterfaceBase
 from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
 from openpilot.selfdrive.car.cruise import VCruiseHelper
-from openpilot.selfdrive.car.helpers import convert_carControlSP, convert_to_capnp
+from openpilot.selfdrive.car.helpers import convert_to_capnp
 
 from openpilot.sunnypilot.mads.helpers import set_alternative_experience, set_car_specific_params
 from openpilot.sunnypilot.selfdrive.car import interfaces as sunnypilot_interfaces
@@ -383,15 +383,7 @@ class Car:
     if self.sm.alive['carControl']:
       # send car controls over can
       now_nanos = self.can_log_mono_time if REPLAY else _MONOTONIC_NS()
-      if CC_SP is self._cc_sp_reader_prev and self._cc_sp_dc_prev is not None:
-        cc_sp_dc = self._cc_sp_dc_prev
-      else:
-        cc_sp_dc = convert_carControlSP(CC_SP)
-        if type(CC_SP).__name__ == '_DynamicStructReader':
-          self._cc_sp_reader_prev = CC_SP
-          self._cc_sp_dc_prev = cc_sp_dc
-
-      self.last_actuators_output, can_sends = self.CI.apply(CC, cc_sp_dc, now_nanos)
+      self.last_actuators_output, can_sends = self.CI.apply(CC, CC_SP, now_nanos)
       if self._ecs_drain_into is not None:
         self._ecs_drain_into(can_sends, max_frames=8)
       elif self.ecs_tx_rx is not None:

@@ -31,6 +31,7 @@ class ControlsExt(ModelStateBase):
     self._params_thread_started: bool = False
     self.blinker_pause_lateral = BlinkerPauseLateral()
     self.blinker_pause_lateral.get_params()
+    self.lat_active = False
 
     self._lagd_toggle: bool = self.params.get_bool("LagdToggle") if self._is_torque_tuning else False
     self._lagd_value_cache: float = float(self.lat_delay)
@@ -61,17 +62,9 @@ class ControlsExt(ModelStateBase):
     if pidd_selected(self.CP):
       self.pidd = LatControlPidd(self.CP, self.CP_SP, CI, dt)
       return self.pidd
-    enforce_torque_control = self.params.get_bool("EnforceTorqueControl")
-    torque_versions = self.params.get("TorqueControlTune")
-    if not enforce_torque_control:
-      if self._is_torque_tuning:
-        return LatControlTorqueV0(self.CP, self.CP_SP, CI, dt)  # FIXME-SP: revert when upstream fixes tuning issues with v1
-      return lac
-
-    if torque_versions == 0.0:  # v0
+    if self._is_torque_tuning and self.params.get("TorqueControlTune") == 0.0:
       return LatControlTorqueV0(self.CP, self.CP_SP, CI, dt)
-    else:
-      return lac
+    return lac
 
   def params_thread_sp(self, evt: threading.Event) -> None:
     while not evt.wait(PARAMS_UPDATE_PERIOD):
@@ -105,6 +98,10 @@ class ControlsExt(ModelStateBase):
       self._param_update_time = now
 
   def get_lat_active(self, sm: messaging.SubMaster, CS=None, ss_sp=None, ss=None) -> bool:
+    self.lat_active = self._get_lat_active(sm, CS=CS, ss_sp=ss_sp, ss=ss)
+    return self.lat_active
+
+  def _get_lat_active(self, sm: messaging.SubMaster, CS=None, ss_sp=None, ss=None) -> bool:
     if self.blinker_pause_lateral.enabled and self.blinker_pause_lateral.update(sm['carState'] if CS is None else CS):
       return False
 

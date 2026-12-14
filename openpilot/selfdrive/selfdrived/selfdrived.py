@@ -139,6 +139,8 @@ class SelfdriveD:
     self.is_metric = self.params.get_bool("IsMetric")
     self.is_ldw_enabled = self.params.get_bool("IsLdwEnabled")
     self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
+    self.chestnut_loading = self.params.get_bool("ChestnutLoading")
+    self.chestnut_active = self.params.get("ChestnutActive")
     openpilot_enabled = self.params.get_bool("OpenpilotEnabledToggle")
 
     car_recognized = self.CP.brand != 'mock'
@@ -162,7 +164,7 @@ class SelfdriveD:
     self.events_prev = []
     self.logged_comm_issue = None
     self.not_running_prev = None
-    self.personality = get_sanitize_int_param(
+    self.personality = self._personality_param = get_sanitize_int_param(
       "LongitudinalPersonality",
       min(log.LongitudinalPersonality.schema.enumerants.values()),
       max(log.LongitudinalPersonality.schema.enumerants.values()),
@@ -246,6 +248,7 @@ class SelfdriveD:
 
     self._dm_rf = -1
     self._dm_too_distracted = False
+    self._dm_sleep_warning = False
     self._dm_alert_event: int | None = None
 
     self._lp_sp_rf = -1
@@ -462,6 +465,7 @@ class SelfdriveD:
           self.dm_lockout_set = False
         self._dm_too_distracted = lockout or dm.alwaysOnLockout
         alert_level = dm.alertLevel
+        self._dm_sleep_warning = bool(dm.visionPolicyState.alwaysOnSleep.warning and alert_level == AlertLevel.none)
         if alert_level == AlertLevel.one:
           self._dm_alert_event = EventName.driverDistracted1 if dm.activePolicy == MonitoringPolicy.vision else EventName.driverUnresponsive1
         elif alert_level == AlertLevel.two:
@@ -476,6 +480,8 @@ class SelfdriveD:
 
       if self._dm_too_distracted:
         self.events.add(EventName.tooDistracted)
+      if sm.updated['driverMonitoringState'] and self._dm_sleep_warning:
+        self.events.add(EventName.sleepWarning)
       if self._dm_alert_event is not None:
         self.events.add(self._dm_alert_event)
 
@@ -1067,14 +1073,17 @@ class SelfdriveD:
 
     self.CS_prev = CS
 
+  # file reads can block for 100+ ms when the disk is busy, so keep them off the 100 Hz loop
   def params_thread(self, evt):
     while not evt.is_set():
+      self.chestnut_loading = self.params.get_bool("ChestnutLoading")
+      self.chestnut_active = self.params.get("ChestnutActive")
       self.is_metric = self.params.get_bool("IsMetric")
       self.is_ldw_enabled = self.params.get_bool("IsLdwEnabled")
       self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
-      self.personality = self.params.get("LongitudinalPersonality", return_default=True)
-      self.chestnut_loading = self.params.get_bool("ChestnutLoading")
-      self.chestnut_active = self.params.get("ChestnutActive")
+      personality = self.params.get("LongitudinalPersonality", return_default=True)
+      if personality != self._personality_param:
+        self.personality = self._personality_param = personality
 
       self.mads.read_params()
       evt.wait(0.1)

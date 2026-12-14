@@ -26,6 +26,7 @@ J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
 J_CRUISE_BP = [0., 10.0, 25., 40.]
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 A_CRUISE_MIN = -0.5
+A_FORCE_DECEL_MIN = -1.2  # unresponsive driver, soft disable
 _CORNER_SOURCES = (SPLongPlanSource.sccVision, SPLongPlanSource.sccMap)
 # Comfort braking scaling fades cleanly back to 1.0 by -1.8 m/s^2 so hard/emergency braking is never softened
 _COMFORT_BRAKE_FADE_BP = (-1.8, -1.2)
@@ -136,7 +137,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     personality = ss.personality
     v_cruise_raw = CS.vCruise
     v_cruise_kph = v_cruise_raw if v_cruise_raw < V_CRUISE_MAX else V_CRUISE_MAX
-    v_cruise = 0.0 if controls_state.forceDecel else (v_cruise_kph * CV.KPH_TO_MS)
+    force_decel = bool(controls_state.forceDecel)
+    v_cruise = 0.0 if force_decel else (v_cruise_kph * CV.KPH_TO_MS)
 
     long_control_off = controls_state.longControlState == LongCtrlState.off
 
@@ -195,7 +197,10 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
                                               action_t=self._action_t)
     output_should_stop_mpc = should_stop(v_ego, output_a_target_mpc)
     pos_accel_scale, a_cruise_max, j_pos_scale, j_neg_scale, comfort_brake_scale, corner_decel_min = get_personality_dynamics(personality)
-    a_cruise_min = corner_decel_min if self.source in _CORNER_SOURCES else A_CRUISE_MIN
+    if force_decel:
+      a_cruise_min = A_FORCE_DECEL_MIN
+    else:
+      a_cruise_min = corner_decel_min if self.source in _CORNER_SOURCES else A_CRUISE_MIN
 
     model_v2 = sm['modelV2']
     curve_offset = self.curve_speed.update(model_v2, sm['vehicleParameters'].roll)
@@ -203,7 +208,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     output_a_target_e2e = model_action.desiredAcceleration + curve_offset
     output_should_stop_e2e = model_action.shouldStop
 
-    self.a_cruise = get_cruise_accel(v_cruise, v_ego, self.a_cruise, prev_output_a_target, self.dt,
+    self.a_cruise = get_cruise_accel(v_cruise, self.v_desired_filter.x, self.a_cruise, prev_output_a_target, self.dt,
                                      a_ego=CS.aEgo, a_min=a_cruise_min, a_max=a_cruise_max,
                                      j_pos_scale=j_pos_scale, j_neg_scale=j_neg_scale)
     cruise_should_stop = should_stop(v_ego, self.a_cruise)
@@ -253,7 +258,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     longitudinalPlan.accels = self.a_desired_trajectory.tolist()
     longitudinalPlan.jerks = self.j_desired_trajectory.tolist()
 
-    longitudinalPlan.hasLead = sm['radarState'].leadOne.present
+    longitudinalPlan.hasLead = sm['radarState'].leadOne.present or sm['radarState'].leadTwo.present
     longitudinalPlan.longitudinalPlanSource = self.mpc.source
     longitudinalPlan.fcw = self.fcw
 

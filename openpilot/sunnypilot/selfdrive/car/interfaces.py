@@ -8,6 +8,7 @@ from typing import Any
 
 from opendbc.car import structs
 from opendbc.car.interfaces import CarInterfaceBase
+from opendbc.car.hyundai.values import HyundaiFlags
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.selfdrive.controls.lib.nnlc.helpers import get_nn_model_path
@@ -21,7 +22,7 @@ def _enforce_torque_lateral_control(CP: structs.CarParams, params: Params | None
   if params is None:
     params = Params()
 
-  if CP.steerControlType != structs.CarParams.SteerControlType.angle:
+  if CP.steerControlType == structs.CarParams.SteerControlType.torque:
     enabled = params.get_bool("EnforceTorqueControl")
 
   return enabled
@@ -37,7 +38,7 @@ def _initialize_neural_network_lateral_control(CP: structs.CarParams, CP_SP: str
   if nnlc_model_name == "MOCK":
     cloudlog.error({"nnlc event": "car doesn't match any Neural Network model"})
 
-  if nnlc_model_name != "MOCK" and CP.steerControlType != structs.CarParams.SteerControlType.angle:
+  if nnlc_model_name != "MOCK" and CP.steerControlType == structs.CarParams.SteerControlType.torque:
     enabled = params.get_bool("NeuralNetworkLateralControl")
 
   CP_SP.neuralNetworkLateralControl.model.path = nnlc_model_path
@@ -78,8 +79,8 @@ def _cleanup_unsupported_params(CP: structs.CarParams, CP_SP: structs.CarParamsS
     params.put_bool("LateralJerkTorqueController", False, block=True)
     params.put_bool("NeuralNetworkLateralControl", False, block=True)
 
-  if CP.steerControlType == structs.CarParams.SteerControlType.angle:
-    cloudlog.warning("SteerControlType is angle, cleaning up params")
+  if CP.steerControlType != structs.CarParams.SteerControlType.torque:
+    cloudlog.warning("SteerControlType is not torque, cleaning up params")
     params.remove("NeuralNetworkLateralControl")
     params.remove("EnforceTorqueControl")
     params.remove("LateralJerkTorqueController")
@@ -93,6 +94,9 @@ def _cleanup_unsupported_params(CP: structs.CarParams, CP_SP: structs.CarParamsS
     params.remove("CustomAccIncrementsEnabled")
     params.remove("SmartCruiseControlVision")
     params.remove("SmartCruiseControlMap")
+
+  if CP.brand == "hyundai" and CP.flags & HyundaiFlags.CANFD:
+    params.remove("HyundaiLongitudinalTuning")
 
   set_speed_limit_assist_availability(CP, CP_SP, params)
 
@@ -136,6 +140,7 @@ def initialize_params(params) -> list[dict[str, Any]]:
   keys.extend([
     "ToyotaEnforceStockLongitudinal",
     "ToyotaStopAndGoHack",
+    "ToyotaEnhancedBsm",
     "ToyotaTSS2Smooth",
   ])
 

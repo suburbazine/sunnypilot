@@ -287,12 +287,9 @@
               "description": "Enable this to enforce sunnypilot to steer with Torque lateral control.",
               "visibility": [
                 {
-                  "type": "not",
-                  "condition": {
-                    "type": "capability",
-                    "field": "steer_control_type",
-                    "equals": "angle"
-                  }
+                  "type": "capability",
+                  "field": "torque_allowed",
+                  "equals": true
                 }
               ],
               "enablement": [
@@ -330,12 +327,9 @@
                   "description": "Looks ahead at planned steering to reduce sudden corrections, so the wheel moves more smoothly through turns. Works with Self-Tune and custom tuning. Thanks to @twilsonco for the implementation.",
                   "visibility": [
                     {
-                      "type": "not",
-                      "condition": {
-                        "type": "capability",
-                        "field": "steer_control_type",
-                        "equals": "angle"
-                      }
+                      "type": "capability",
+                      "field": "torque_allowed",
+                      "equals": true
                     }
                   ],
                   "enablement": [
@@ -482,7 +476,7 @@
                   "options": [
                     {
                       "value": "",
-                      "label": "Default"
+                      "label": "Default (v1.0)"
                     },
                     {
                       "value": 2.0,
@@ -1910,11 +1904,6 @@
               "enablement": [
                 {
                   "type": "not_engaged"
-                },
-                {
-                  "type": "capability",
-                  "field": "torque_allowed",
-                  "equals": true
                 }
               ]
             },
@@ -2125,12 +2114,9 @@
               "description": "Use a neural network for lateral control instead of the default torque controller.",
               "visibility": [
                 {
-                  "type": "not",
-                  "condition": {
-                    "type": "capability",
-                    "field": "steer_control_type",
-                    "equals": "angle"
-                  }
+                  "type": "capability",
+                  "field": "torque_allowed",
+                  "equals": true
                 }
               ],
               "enablement": [
@@ -2191,8 +2177,8 @@
         {
           "key": "HyundaiLongitudinalTuning",
           "widget": "toggle",
-          "title": "Custom Longitudinal Tuning",
-          "description": "Accelerates and brakes the way your car's own cruise control does.",
+          "title": "Factory-Style Acceleration",
+          "description": "Accelerates and brakes the way your car's own cruise control does. Not needed on CAN FD vehicles, which already respond to sunnypilot as sent.",
           "visibility": [
             {
               "type": "capability",
@@ -2207,6 +2193,11 @@
             {
               "type": "capability",
               "field": "has_longitudinal_control",
+              "equals": true
+            },
+            {
+              "type": "capability",
+              "field": "hyundai_long_tuning_available",
               "equals": true
             }
           ]
@@ -2336,6 +2327,23 @@
               "type": "param",
               "key": "ToyotaEnforceStockLongitudinal",
               "equals": false
+            }
+          ]
+        },
+        {
+          "key": "ToyotaEnhancedBsm",
+          "widget": "toggle",
+          "needs_onroad_cycle": true,
+          "title": "Enhanced Blind Spot Monitoring (Alpha)",
+          "description": "sunnypilot will read blind spot status directly from the blind spot sensors, for vehicles that don't report it otherwise. Works above 7 mph (11 km/h). This is an alpha feature. Use at your own risk.",
+          "enablement": [
+            {
+              "type": "not_engaged"
+            },
+            {
+              "type": "capability",
+              "field": "toyota_enhanced_bsm_available",
+              "equals": true
             }
           ]
         },

@@ -9,6 +9,8 @@ _ROAD_EDGES_SHAPE = (ModelConstants.NUM_ROAD_EDGES, ModelConstants.IDX_N, ModelC
 _POSE_SHAPE = (ModelConstants.POSE_WIDTH,)
 _WIDE_FROM_DEVICE_SHAPE = (ModelConstants.WIDE_FROM_DEVICE_WIDTH,)
 _LEAD_SHAPE = (ModelConstants.LEAD_TRAJ_LEN, ModelConstants.LEAD_WIDTH)
+_LEAD_MHP_SIZE = ModelConstants.LEAD_MHP_N * (2 * math.prod(_LEAD_SHAPE) + ModelConstants.LEAD_MHP_SELECTION)
+_LEAD_NON_MHP_SHAPE = (ModelConstants.LEAD_MHP_SELECTION, *_LEAD_SHAPE)
 _LAT_PLANNER_SOLUTION_SHAPE = (ModelConstants.IDX_N, ModelConstants.LAT_PLANNER_SOLUTION_WIDTH)
 _DESIRED_CURV_SHAPE = (ModelConstants.DESIRED_CURV_WIDTH,)
 _ACTION_SHAPE = (ModelConstants.ACTION_WIDTH,)
@@ -171,7 +173,10 @@ class Parser:
     if 'wide_from_device_euler' in outs:
       self.parse_mdn('wide_from_device_euler', outs, out_shape=_WIDE_FROM_DEVICE_SHAPE)
     if 'lead' in outs:
-      self.parse_mdn('lead', outs, out_shape=_LEAD_SHAPE)
+      if outs['lead'].shape[1] == _LEAD_MHP_SIZE:
+        self.parse_mdn('lead', outs, out_shape=_LEAD_SHAPE, in_N=ModelConstants.LEAD_MHP_N, out_N=ModelConstants.LEAD_MHP_SELECTION)
+      else:
+        self.parse_mdn('lead', outs, out_shape=_LEAD_NON_MHP_SHAPE, in_N=1, out_N=0)
     if 'lat_planner_solution' in outs:
       self.parse_mdn('lat_planner_solution', outs, out_shape=_LAT_PLANNER_SOLUTION_SHAPE)
     if 'desired_curvature' in outs:
