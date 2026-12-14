@@ -19,8 +19,6 @@ from openpilot.common.hardware.comma.amplifier import Amplifier
 
 MODEM_STATE_PATH = "/dev/shm/modem"
 DISPLAY_KTHREAD_PREFIXES = ("crtc_commit:", "crtc_event:", "rot_commitq_", "rot_doneq_", "rot_fenceq_")
-UFS_HIBERN8_ENABLE_PATH = "/sys/devices/platform/soc/1d84000.ufshc/hibern8_on_idle_enable"
-UFS_CLKGATE_PERF_PATH = "/sys/devices/platform/soc/1d84000.ufshc/clkgate_delay_ms_perf"
 FSTRIM_STAMP_PATH = "/dev/shm/last_data_fstrim"
 
 NetworkType = log.DeviceState.NetworkType
@@ -414,13 +412,13 @@ class HardwareComma(HardwareBase):
       affine_irq(6, n)
 
     # display + rotator core (re-affined after cpu5 comes back online; prevents crtc_commit FIFO-16 from preempting core 4)
+    # Note: never disable 1d84000.ufshc/hibern8_on_idle_enable on SDM845 4.9.103 — ufshcd_gate_work() still gates
+    # UFS clocks/ref_clk/bus votes while the link is active, triggering UFS EH resets and 0x00880064 SPI external aborts.
     if not powersave_enabled:
       affine_irq(5, "fts_ts")
       affine_irq(5, "msm_drm")
       affine_kthreads("5", DISPLAY_KTHREAD_PREFIXES)
-      _write_if_exists("0", UFS_HIBERN8_ENABLE_PATH)
     else:
-      _write_if_exists("1", UFS_HIBERN8_ENABLE_PATH)
       _maybe_fstrim_data()
 
   def get_gpu_usage_percent(self):
@@ -467,7 +465,6 @@ class HardwareComma(HardwareBase):
     # *** UFS storage, ext4 /data & VM writeback config ***
     # Keep CFQ (preserves AGNOS ionice idle vs best-effort isolation) but tune for UFS flash NCQ
     subprocess.run(["sudo", "mount", "-o", "remount,nodiscard", "/data"], check=False)
-    _write_if_exists("100", UFS_CLKGATE_PERF_PATH)
     _write_if_exists("32", "/sys/block/sda/queue/iosched/quantum")
     _write_if_exists("50", "/sys/block/sda/queue/iosched/fifo_expire_sync")
     _write_if_exists("125", "/sys/block/sda/queue/iosched/fifo_expire_async")

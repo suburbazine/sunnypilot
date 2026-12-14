@@ -51,3 +51,24 @@ class TestHardwareTuning(OpenpilotTestCase):
     with mock.patch("os.path.exists", return_value=True), \
          mock.patch.object(hw, "sudo_write", side_effect=OSError(22, "Invalid argument")):
       self.assertFalse(hw._write_if_exists("50", "/fake/sysfs/node"))
+
+  def test_hardware_never_writes_ufs_hibern8_or_clkgate(self):
+    writes: list[tuple[str, str]] = []
+    with mock.patch.object(hw, "sudo_write", side_effect=lambda v, p: writes.append((v, p))), \
+         mock.patch.object(hw, "_write_if_exists", side_effect=lambda v, p: writes.append((v, p)) or True), \
+         mock.patch.object(hw, "affine_irq"), \
+         mock.patch.object(hw, "affine_kthreads"), \
+         mock.patch.object(hw, "_maybe_fstrim_data"), \
+         mock.patch.object(hw, "gpio_init"), \
+         mock.patch.object(hw, "gpio_set"), \
+         mock.patch("subprocess.run"), \
+         mock.patch("subprocess.check_output", return_value="320\n"), \
+         mock.patch("subprocess.call"):
+      dev = hw.HardwareComma()
+      with mock.patch.object(dev, "get_device_type", return_value="mici"):
+        dev.initialize_hardware()
+        dev.set_power_save(False)
+        dev.set_power_save(True)
+
+    ufs_writes = [p for _, p in writes if "1d84000.ufshc" in p]
+    self.assertEqual(ufs_writes, [])
