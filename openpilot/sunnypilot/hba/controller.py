@@ -33,7 +33,9 @@ LEAD_CLEAR_HOLD_S = 2.0
 # Anti-flicker timing (seconds)
 TRAFFIC_CLEAR_HOLD_S = 2.5       # Hold low beams after oncoming/taillight clears
 URBAN_CLEAR_HOLD_S = 3.0         # Hold low beams after leaving lit town/gas-station corridor
-MIN_HIGH_BEAM_HOLD_S = 1.5       # Ignore <1.5s stock HBA glitches if vision sees clear dark road
+URBAN_ACTIVE_CONFIRM_S = 0.8     # Sustained urban/ambient confirmation before dropping already-ON high beams
+MIN_HIGH_BEAM_HOLD_S = 1.5       # Minimum ON time against non-traffic dips (never delays traffic dims)
+MIN_LOW_BEAM_HOLD_S = 2.0        # Minimum OFF cooldown before re-enabling even when stock=2
 OVERRIDE_DARK_CONFIRM_S = 1.5    # Require 1.5s clean dark vision before turning HIGH from LOW against stock=1
 MIN_LOW_BEAM_BEFORE_OVERRIDE_S = 4.0  # Minimum time in LOW before OVERRIDE_FALSE_DIP can re-enable against stock=1
 AMBIGUOUS_DEFER_HOLD_S = 2.0     # After deferring to stock for an ambiguous light, wait 2.0s before overriding back HIGH
@@ -100,6 +102,7 @@ class HbaController:
     self._last_traffic_t = -1e9
     self._last_lead_t = -1e9
     self._last_urban_t = -1e9
+    self._urban_accum_s = 0.0
     self._last_ambiguous_t = -1e9
     self._ambiguous_accum_s = 0.0
     self._last_update_t: float | None = None
@@ -115,6 +118,7 @@ class HbaController:
     self._last_traffic_t = -1e9
     self._last_lead_t = -1e9
     self._last_urban_t = -1e9
+    self._urban_accum_s = 0.0
     self._last_ambiguous_t = -1e9
     self._ambiguous_accum_s = 0.0
     self._last_update_t = None
@@ -129,6 +133,7 @@ class HbaController:
       self._last_high_off_t = t
     self._high_beam_active = False
     self._ambiguous_accum_s = 0.0
+    self._urban_accum_s = 0.0
 
   def update(self, inp: HbaInputs) -> HbaOutput:
     t = inp.mono_time
@@ -170,6 +175,17 @@ class HbaController:
 
     urban_now = inp.urban_map_suppress or bool(vis is not None and vis.urban_lit)
     if urban_now:
+      self._urban_accum_s = min(1.5, self._urban_accum_s + dt)
+    else:
+      self._urban_accum_s = max(0.0, self._urban_accum_s - 0.5 * dt)
+
+    high_hold_active = self._high_beam_active and (t - self._last_high_on_t) < MIN_HIGH_BEAM_HOLD_S
+    urban_trigger = (
+      urban_now
+      if not self._high_beam_active
+      else (self._urban_accum_s >= URBAN_ACTIVE_CONFIRM_S and not high_hold_active)
+    )
+    if urban_trigger:
       self._last_urban_t = t
 
     if vis is not None and vis.ambiguous_corridor_light:
@@ -197,7 +213,7 @@ class HbaController:
       and not vis.oncoming_vehicle
       and not vis.taillight_vehicle
       and not lead_blocking
-      and not urban_now
+      and not urban_trigger
       and not inp.blindspot_active
     )
     vision_clean_dark = (
@@ -232,7 +248,7 @@ class HbaController:
       self._set_low(t)
       return HbaOutput(CMD_LOW_BEAM, HbaReason.LEAD_VEHICLE, 1.0)
 
-    if urban_now:
+    if urban_trigger:
       self._set_low(t)
       return HbaOutput(CMD_LOW_BEAM, HbaReason.URBAN_LIT, 1.0)
 
@@ -251,6 +267,8 @@ class HbaController:
 
     # --- ALLOW / SUPPLEMENT LOGIC ---
     if stock_high:
+      if not self._high_beam_active and (t - self._last_high_off_t) < MIN_LOW_BEAM_HOLD_S:
+        return HbaOutput(CMD_LOW_BEAM, HbaReason.TRAFFIC_HOLD, 1.0)
       if not self._high_beam_active:
         self._last_high_on_t = t
       self._high_beam_active = True
@@ -286,7 +304,10 @@ class HbaController:
       and (t - self._dark_clear_since_t) >= OVERRIDE_DARK_CONFIRM_S
       and low_hold_satisfied
     )
-    if (not inp.blindspot_active) and has_false_dip_distractor and (dark_confirmed or (self._high_beam_active and vision_clean_dark_hold)):
+    if (not inp.blindspot_active) and (
+      (has_false_dip_distractor and (dark_confirmed or (self._high_beam_active and vision_clean_dark_hold)))
+      or (high_hold_active and vision_clean_dark_hold)
+    ):
       if not self._high_beam_active:
         self._last_high_on_t = t
       self._high_beam_active = True

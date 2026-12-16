@@ -612,6 +612,22 @@ class TestHba(unittest.TestCase):
     self.assertFalse(w_on4)
     self.assertFalse(w_tail4)
 
+    # 5. Off-road right-side Christmas display above horizon & roadside LED sign in ditch (route 001e seg10/seg17) -> MUST ignore!
+    wy5, wu5, wv5 = _blank_night_yuv(bg_y=27)
+    _draw_blob(wy5, wu5, wv5, 0.76, 0.48, 3, 3, 120, 95, 175)   # elevated hillside display (dx=+0.26, dy=-0.02)
+    _draw_blob(wy5, wu5, wv5, 0.89, 0.48, 2, 2, 110, 108, 185)  # far-right yard light above horizon
+    _draw_blob(wy5, wu5, wv5, 0.78, 0.52, 4, 3, 110, 102, 192)  # far-right ditch LED sign (dx=+0.28, dy=+0.02 -> dx/dy=14)
+    _draw_blob(wy5, wu5, wv5, 0.66, 0.56, 2, 1, 62, 113, 180)   # dim ground reflection under sign (peak_y=62)
+    w_on5, w_tail5 = det.analyze_wide_yuv(wy5, wu5, wv5, narrow_barrel_zone=False)
+    self.assertFalse(w_on5)
+    self.assertFalse(w_tail5)
+
+    # 6. Narrow right-shoulder red LED signboard at horizon (route 001e seg9/seg10) -> MUST ignore!
+    ny, nu, nv = _blank_night_yuv(bg_y=27)
+    _draw_blob(ny, nu, nv, 0.75, 0.503, 14, 7, 115, 101, 192)   # large red LED signboard off right shoulder
+    res_sign = det.analyze_yuv(ny, nu, nv, high_conversion_gain=True, exposure_pct=14.0, high_beam_currently_on=True)
+    self.assertFalse(res_sign.taillight_vehicle)
+
   def test_controller_blocks_override_on_tiny_reflector_or_bsm_and_uses_leaky_amb_debounce(self):
     from openpilot.sunnypilot.hba.detector import VisionDetection
     ctrl = HbaController(mode=HbaMode.SUPPLEMENT)
@@ -643,6 +659,115 @@ class TestHba(unittest.TestCase):
       high_on = out_p.desired_state == CMD_HIGH_BEAM
     self.assertEqual(out_p.desired_state, CMD_LOW_BEAM)
     self.assertEqual(out_p.reason, HbaReason.STOCK_DIM_DEFER)
+
+  def test_detector_studio_swing_ceiling_catches_close_single_and_wide_headlights(self):
+    det = HbaVisionDetector()
+
+    # 1. Close oncoming headlight at dy=+0.08 capped at BT.601 studio-swing Y=237 -> instant oncoming
+    y, u, v = _blank_night_yuv(bg_y=27)
+    _draw_headlight(y, u, v, 0.44, 0.58, 4, 3, peak_y=237, ring_y=120, outer_y=55)
+    res_close = det.analyze_yuv(y, u, v, high_conversion_gain=True, exposure_pct=13.2)
+    self.assertTrue(res_close.oncoming_vehicle)
+
+    # 2. Single blooming oncoming headlight on curve capped at Y=237 -> frame-1 oncoming
+    det.reset()
+    y_s, u_s, v_s = _blank_night_yuv(bg_y=27)
+    _draw_headlight(y_s, u_s, v_s, 0.46, 0.52, 4, 2, peak_y=237, ring_y=115, outer_y=50)
+    res_single = det.analyze_yuv(y_s, u_s, v_s, high_conversion_gain=True, exposure_pct=13.2)
+    self.assertTrue(res_single.oncoming_vehicle)
+
+    # 3. Wide-camera flank oncoming headlight capped at Y=237 -> wide_oncoming=True
+    wy, wu, wv = _blank_night_yuv(bg_y=27)
+    _draw_headlight(wy, wu, wv, 0.25, 0.52, 4, 3, peak_y=237, ring_y=120, outer_y=55)
+    w_on, w_tail = det.analyze_wide_yuv(wy, wu, wv, narrow_barrel_zone=False)
+    self.assertTrue(w_on)
+    self.assertFalse(w_tail)
+
+    # 4. Close non-blooming white fog line at dy=+0.08 even at Y=237 -> still rejected
+    det.reset()
+    y_f, u_f, v_f = _blank_night_yuv(bg_y=27)
+    _draw_blob(y_f, u_f, v_f, 0.55, 0.58, 3, 2, 237, 128, 128)
+    res_fog = det.analyze_yuv(y_f, u_f, v_f, high_conversion_gain=True, exposure_pct=13.2, high_beam_currently_on=True)
+    self.assertFalse(res_fog.oncoming_vehicle)
+
+  def test_detector_high_beam_onset_foreground_luma_does_not_trip_urban_lit(self):
+    det = HbaVisionDetector()
+    y_low, u_low, v_low = _blank_night_yuv(bg_y=28)
+    res_low = det.analyze_yuv(y_low, u_low, v_low, high_conversion_gain=True, exposure_pct=13.2, high_beam_currently_on=False)
+    self.assertFalse(res_low.urban_lit)
+    self.assertTrue(res_low.is_dark_road)
+
+    # High beams turn ON and brightly illuminate foreground road below horizon (mean_scene_luma > 70, dark sky Y=28)
+    y_hi, u_hi, v_hi = _blank_night_yuv(bg_y=28)
+    y_hi[200:, :] = 155
+    for _ in range(12):
+      res_hi = det.analyze_yuv(y_hi, u_hi, v_hi, high_conversion_gain=True, exposure_pct=13.2, high_beam_currently_on=True)
+      self.assertFalse(res_hi.urban_lit)
+      self.assertTrue(res_hi.is_dark_road)
+      self.assertGreater(res_hi.mean_scene_luma, 58.0)
+
+    # Real oncoming car during high-beam onset must still be detected immediately (never skipped by short-circuit)
+    y_car, u_car, v_car = y_hi.copy(), u_hi.copy(), v_hi.copy()
+    _draw_headlight(y_car, u_car, v_car, 0.44, 0.51, 4, 3, peak_y=237, ring_y=120, outer_y=55)
+    _draw_headlight(y_car, u_car, v_car, 0.48, 0.51, 4, 3, peak_y=237, ring_y=120, outer_y=55)
+    res_car = det.analyze_yuv(y_car, u_car, v_car, high_conversion_gain=True, exposure_pct=13.2, high_beam_currently_on=True)
+    self.assertTrue(res_car.oncoming_vehicle)
+
+    # Genuinely bright upper sky after onset still flags urban_lit
+    y_lit, u_lit, v_lit = _blank_night_yuv(bg_y=52)
+    res_lit = det.analyze_yuv(y_lit, u_lit, v_lit, high_conversion_gain=True, exposure_pct=13.2, high_beam_currently_on=True)
+    self.assertTrue(res_lit.urban_lit)
+    self.assertFalse(res_lit.is_dark_road)
+
+  def test_controller_debounces_urban_and_enforces_min_on_and_min_off_holds(self):
+    from openpilot.sunnypilot.hba.detector import VisionDetection
+    ctrl = HbaController(mode=HbaMode.SUPPLEMENT)
+    vis_dark = VisionDetection(False, False, False, False, True, 0, 0, 28.0, 0.5, 0.5)
+    vis_urban = VisionDetection(False, False, False, True, False, 3, 3, 46.0, 0.5, 0.5)
+    vis_car = VisionDetection(True, False, False, False, True, 0, 0, 28.0, 0.5, 0.5)
+
+    # Turn HIGH on dark road with stock=2
+    out = ctrl.update(HbaInputs(10.0, 22.0, 0.0, True, True, False, False, 2, False, 999.0, vis_dark))
+    self.assertEqual(out.desired_state, CMD_HIGH_BEAM)
+
+    # Transient 0.3s urban_lit glitch right after high beams ignite -> MUST NOT self-strobe!
+    for step in range(1, 4):
+      out = ctrl.update(HbaInputs(10.0 + step * 0.1, 22.0, 0.0, True, True, True, False, 2, False, 999.0, vis_urban))
+      self.assertEqual(out.desired_state, CMD_HIGH_BEAM)
+    # Scene settles dark -> remains steady HIGH past 1.5s without delayed urban hold firing
+    for step in range(4, 20):
+      out = ctrl.update(HbaInputs(10.0 + step * 0.1, 22.0, 0.0, True, True, True, False, 2, False, 999.0, vis_dark))
+      self.assertEqual(out.desired_state, CMD_HIGH_BEAM)
+
+    # Sustained urban_lit (>= 0.8s) after min ON hold smoothly dims to URBAN_LIT
+    for step in range(20, 29):
+      out = ctrl.update(HbaInputs(10.0 + step * 0.1, 22.0, 0.0, True, True, True, False, 2, False, 999.0, vis_urban))
+    self.assertEqual(out.desired_state, CMD_LOW_BEAM)
+    self.assertEqual(out.reason, HbaReason.URBAN_LIT)
+
+    # Real oncoming car dims in 0 ms even 0.1 s after high beams turn on (never delayed by MIN_HIGH_BEAM_HOLD_S!)
+    ctrl.reset()
+    out = ctrl.update(HbaInputs(30.0, 22.0, 0.0, True, True, False, False, 2, False, 999.0, vis_dark))
+    self.assertEqual(out.desired_state, CMD_HIGH_BEAM)
+    out = ctrl.update(HbaInputs(30.1, 22.0, 0.0, True, True, True, False, 2, False, 999.0, vis_car))
+    self.assertEqual(out.desired_state, CMD_LOW_BEAM)
+    self.assertEqual(out.reason, HbaReason.VISION_ONCOMING)
+
+    # Rapid stock 2 -> 1 -> 2 flicker: held ON during <1.5s glitch, and once OFF held LOW >= 2.0s even if stock=2
+    ctrl.reset()
+    out = ctrl.update(HbaInputs(50.0, 22.0, 0.0, True, True, False, False, 2, False, 999.0, vis_dark))
+    self.assertEqual(out.desired_state, CMD_HIGH_BEAM)
+    out = ctrl.update(HbaInputs(50.3, 22.0, 0.0, True, True, True, False, 1, False, 999.0, vis_dark))
+    self.assertEqual(out.desired_state, CMD_HIGH_BEAM)
+    # After MIN_HIGH_BEAM_HOLD_S (51.6s), featureless stock=1 drops cleanly to LOW
+    out = ctrl.update(HbaInputs(51.6, 22.0, 0.0, True, True, True, False, 1, False, 999.0, vis_dark))
+    self.assertEqual(out.desired_state, CMD_LOW_BEAM)
+    # 0.5s later (52.1s), stock flickers back to 2 -> MUST stay LOW for MIN_LOW_BEAM_HOLD_S (2.0s)
+    out = ctrl.update(HbaInputs(52.1, 22.0, 0.0, True, True, False, False, 2, False, 999.0, vis_dark))
+    self.assertEqual(out.desired_state, CMD_LOW_BEAM)
+    # At 53.7s (>= 2.0s since 51.6s), cleanly turns back HIGH
+    out = ctrl.update(HbaInputs(53.7, 22.0, 0.0, True, True, False, False, 2, False, 999.0, vis_dark))
+    self.assertEqual(out.desired_state, CMD_HIGH_BEAM)
 
 
 if __name__ == "__main__":

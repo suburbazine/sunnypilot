@@ -130,7 +130,8 @@ def main() -> None:
     except Exception:
       cloudlog.exception("hbad: failed to set core affinity")
     try:
-      os.nice(10)
+      # Higher priority than nice +10 4K Atlas encoding on Silver cores so 0.6s IPC never starves
+      os.nice(5)
     except OSError:
       pass
 
@@ -223,11 +224,11 @@ def main() -> None:
 
       # Only spend CPU on vision when Auto HBA stalk & low beams are actually active!
       vis_result = None
+      exp_pct = float(cam_state.exposureValPercent) if cam_state is not None else None
       if car_hba.hba_control_mode and car_hba.headlamp_low and not car_hba.headlamp_high_sw and buf is not None:
         calib = sm.data.get("extrinsicsCalibration")
         pitch = float(calib.rpyCalib[1]) if (calib is not None and len(calib.rpyCalib) == 3) else 0.0
         yaw = float(calib.rpyCalib[2]) if (calib is not None and len(calib.rpyCalib) == 3) else 0.0
-        exp_pct = float(cam_state.exposureValPercent) if cam_state is not None else None
         hcg = bool(cam_state.highConversionGain) if cam_state is not None else None
         curvature = _extract_curvature(sm)
         y_h, u_h, v_h = _extract_half_res_yuv(buf)
@@ -290,13 +291,14 @@ def main() -> None:
       log_key = (out.desired_state, int(out.reason), car_hba.stock_hba_state)
       if log_key != prev_log_state and car_hba.hba_control_mode:
         prev_log_state = log_key
+        exp_str = f" exp={exp_pct:.1f}%" if exp_pct is not None else ""
         vis_str = (
           f"oncoming={vis_result.oncoming_vehicle} tail={vis_result.taillight_vehicle} "
           f"w_on={vis_result.wide_oncoming} w_tail={vis_result.wide_taillight} "
           f"amb={vis_result.ambiguous_corridor_light} urban={vis_result.urban_lit} "
           f"dark={vis_result.is_dark_road} oh={vis_result.overhead_light_count} "
           f"noncar={vis_result.noncar_light_count} dist={vis_result.strong_distractor_count} "
-          f"bsm={int(bsm_active)} luma={vis_result.ambient_luma:.1f}"
+          f"bsm={int(bsm_active)} luma={vis_result.ambient_luma:.1f} mean={vis_result.mean_scene_luma:.1f}{exp_str}"
           if vis_result is not None else "vision=off"
         )
         cloudlog.info(

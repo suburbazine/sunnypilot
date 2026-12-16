@@ -53,6 +53,7 @@ class VisionDetection:
   barrel_count: int = 0                       # Confirmed orange+white striped construction barrels
   wide_oncoming: bool = False                 # Wide-angle flank oncoming headlight detection
   wide_taillight: bool = False                # Wide-angle flank passing/adjacent vehicle taillight detection
+  mean_scene_luma: float = 0.0                # Mean ROI luma (diagnostics)
 
 
 def _extract_blobs(
@@ -367,10 +368,12 @@ class HbaVisionDetector:
 
     # Ambient brightness from upper-half of ROI (4x strided subsample is >20x faster with identical median)
     upper_end = max(1, int((horizon_y + 0.02) * h) - y0)
-    ambient_luma = float(np.median(y_roi[:upper_end:4, ::4]))
+    upper_sub = y_roi[:upper_end:4, ::4]
+    ambient_luma = float(np.median(upper_sub))
+    upper_mean_luma = float(np.mean(upper_sub))
     mean_scene_luma = float(np.mean(y_roi[::4, ::4]))
 
-    # Track high-beam OFF -> ON transition for retroreflective sign self-reflection detection
+    # Track high-beam OFF -> ON transition for retroreflective sign self-reflection & AE settle handling
     if high_beam_currently_on and not self._prev_high_beam_on:
       self._high_beam_onset_frames = 8  # ~0.8 s window right after high beams snap on
     elif self._high_beam_onset_frames > 0:
@@ -378,11 +381,19 @@ class HbaVisionDetector:
     self._prev_high_beam_on = high_beam_currently_on
 
     # Ambient darkness & daytime / well-lit check — fast short-circuit (<0.4 ms) when already bright/daytime!
+    # While high beams are ON, foreground asphalt/trees inside y_roi[upper_end:] are lit by our own beams,
+    # so gate on upper-frame luma (and avoid short-circuiting during the ~0.8 s AE settle transient).
     cam_says_day = (
       (high_conversion_gain is False and exposure_pct is not None and exposure_pct < 3.0)
       or (exposure_pct is not None and exposure_pct < 1.2)
     )
-    is_bright_ambient = ambient_luma >= 42.0 or mean_scene_luma >= 58.0 or cam_says_day
+    if high_beam_currently_on:
+      if self._high_beam_onset_frames > 0:
+        is_bright_ambient = ambient_luma >= 64.0 or cam_says_day
+      else:
+        is_bright_ambient = ambient_luma >= 46.0 or upper_mean_luma >= 62.0 or cam_says_day
+    else:
+      is_bright_ambient = ambient_luma >= 42.0 or mean_scene_luma >= 58.0 or cam_says_day
     if is_bright_ambient:
       self._prev_corridor_tracks = []
       self._prev_taillight_tracks = []
@@ -400,6 +411,7 @@ class HbaVisionDetector:
         blobs=(),
         strong_distractor_count=0,
         barrel_count=0,
+        mean_scene_luma=mean_scene_luma,
       )
 
     # 1. Bright-source mask (headlights, signs, streetlights, canopies)
@@ -675,11 +687,11 @@ class HbaVisionDetector:
           strong_distractor_count += 1
           kind = "sign_white"
         # 1. Own high beams lighting up close painted white fog line / right-shoulder post (<45 m ahead)
-        #    A real oncoming headlight at <45 m is blazingly saturated with strong outer bloom.
-        elif dy > 0.055 and (peak_y < 242.0 or area < int(10 * scale)):
+        #    Studio-swing BT.601 caps saturated headlights at Y=237; require saturation + bloom.
+        elif dy > 0.055 and (peak_y < 234.0 or outer_excess < 12.0 or area < int(10 * scale)):
           noncar_count += 1
           kind = "porch"
-        elif dy > 0.032 and dx > 0.032 and (peak_y < 244.0 or outer_excess < 18.0 or area < int(12 * scale)):
+        elif dy > 0.032 and dx > 0.032 and (peak_y < 234.0 or outer_excess < 18.0 or area < int(12 * scale)):
           # Close right-shoulder white reflector/post on fog line (real car <45m in right lane blazes >244 + huge bloom)
           noncar_count += 1
           if area >= int(14 * scale):
@@ -820,8 +832,10 @@ class HbaVisionDetector:
       if not (in_std_corridor or in_uphill_corridor or in_adj_lane):
         continue
 
-      # Ignore giant gas-station red neon canopies spanning > 6% width above horizon
-      if (bw > 0.065 or bh > 0.055) and dy < 0.01:
+      # Ignore giant gas-station red neon canopies or right-shoulder red LED signboards near the horizon
+      if ((bw > 0.065 or bh > 0.055) and dy < 0.01) or (
+        dx > std_right and dy < 0.015 and (bw > 0.030 or bh > 0.025 or area > int(100 * scale)) and (outer_y - local_bg_y) < 5.0
+      ):
         large_canopy_area += area
         noncar_count += 1
         strong_distractor_count += 1
@@ -1009,7 +1023,7 @@ class HbaVisionDetector:
       b_outer_excess = b.outer_y - b.local_bg_y
       b_global_outer = b.outer_y - ambient_luma
       if (
-        b.peak_y >= 242.0
+        b.peak_y >= 234.0
         and b.ring_y >= 95.0
         and b_outer_excess >= 10.0
         and b_global_outer >= 12.0
@@ -1063,13 +1077,15 @@ class HbaVisionDetector:
         and abs(dx) <= (0.065 + max(0.0, b.cy - horizon_y) * 1.0)
       )
       or (
-        # Close/adjacent-lane blazing pure-red taillight (e.g. vehicle passing on left/right where twin exited narrow FOV)
+        # Close/adjacent-lane blazing pure-red taillight (left passing lane or close right passing where twin exited FOV)
         b.area_px >= int(16 * scale)
         and b.mean_v >= 178.0
         and b.mean_u >= 96.0
         and ((b.mean_v - 128.0) / max(1.0, 128.0 - b.mean_u)) >= 2.15
-        and -0.032 <= (b.cy - horizon_y) <= 0.18
-        and -0.48 <= dx <= 0.36
+        and (
+          (-0.48 <= dx <= 0.10 and -0.032 <= (b.cy - horizon_y) <= 0.18)
+          or (0.10 < dx <= 0.36 and 0.018 <= (b.cy - horizon_y) <= 0.18)
+        )
       )
       for b, dx in taillight_candidates
     )
@@ -1165,6 +1181,7 @@ class HbaVisionDetector:
       blobs=tuple(classified),
       strong_distractor_count=strong_distractor_count,
       barrel_count=total_barrels,
+      mean_scene_luma=mean_scene_luma,
     )
 
   def analyze_wide_yuv(
@@ -1268,11 +1285,15 @@ class HbaVisionDetector:
         continue
       if w_red_stacked[idx_w]:
         continue
+      # On right flank, reject off-road ditch/yard signs above horizon or >~9 m lateral (dx/dy > 4.2),
+      # and dim snow/asphalt ground reflections under signs (real close flank taillights hit peak_y >= 75).
+      if dx > 0.0 and (dy < 0.012 or dx > 4.2 * dy or peak_y < 75.0):
+        continue
       red_ratio = (mean_v - 128.0) / max(1.0, 128.0 - mean_u)
       same_side_wb = wide_barrels_l if dx < 0.0 else wide_barrels_r
 
       if adx < 0.25:
-        # Inner wide flank (0.13..0.25): barrels can reach here at V<=175, r<=2.06 -> require pure laser-red LEDs
+        # Inner wide flank (0.13..0.25): barrels can reach here at V<=175, r<=2.06 -> require pure laser-red LEDs.
         if (
           mean_v >= 178.0
           and mean_u >= 98.0
@@ -1283,23 +1304,26 @@ class HbaVisionDetector:
           wide_taillight = True
           break
       else:
-        # Outer passing flank (0.25..0.49, right beside front fenders):
-        # Accept either pure red markers/taillights OR close overexposed bright red passing taillights
+        # Outer passing flank (0.25..0.49, right beside front fenders): real passing taillights sit below horizon.
+        if dy < 0.012:
+          continue
         if (
           mean_v >= 176.0
           and mean_u >= 94.0
           and red_ratio >= 1.80
           and area >= max(6, int(round(6 * scale)))
+          and (dx < 0.0 or dy >= 0.015)
         ):
           wide_taillight = True
           break
         if (
-          not in_barrel_zone
+          dx < 0.0
+          and not in_barrel_zone
           and same_side_wb == 0
           and area >= max(6, int(round(6 * scale)))
           and mean_v >= 162.0
           and mean_y >= 85.0
-          and dy <= 0.09
+          and 0.015 <= dy <= 0.09
           and red_ratio >= 0.65
         ):
           wide_taillight = True
@@ -1327,7 +1351,7 @@ class HbaVisionDetector:
       if (
         -0.48 <= dx <= -0.15
         and -0.035 <= dy <= 0.08
-        and peak_y >= 242.0
+        and peak_y >= 234.0
         and outer_excess >= 10.0
         and 108.0 <= mean_u <= 152.0
         and 112.0 <= mean_v <= 148.0
@@ -1359,4 +1383,5 @@ class HbaVisionDetector:
       barrel_count=narrow.barrel_count,
       wide_oncoming=wide_oncoming,
       wide_taillight=wide_taillight,
+      mean_scene_luma=narrow.mean_scene_luma,
     )
